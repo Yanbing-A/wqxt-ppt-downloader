@@ -26,11 +26,18 @@
         <span class="chip" id="source">—</span>
       </div>
       <div class="bar"><i id="bar"></i></div>
-      <p class="course" id="course"></p>
+      <p class="meta-line">
+        <span class="meta-course" id="course"></span>
+        <span class="meta-session" id="session" hidden></span>
+      </p>
     </section>
 
     <section class="actions">
       <button class="primary" id="zip">打包下载 ZIP</button>
+      <label class="opt" title="仅去除内容完全相同的幻灯片，保留首次出现的页面。内容相似但不完全相同的幻灯片不会被去除。">
+        <input type="checkbox" id="dedupe">去除不同时间出现的相同幻灯片
+      </label>
+      <button class="ghost" id="pdf">下载 PDF</button>
       <button class="ghost" id="capture">逐页截图（打包下载失效时可使用此功能）</button>
       <button class="ghost" id="refresh">重新检测</button>
     </section>

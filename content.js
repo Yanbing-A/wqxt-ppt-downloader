@@ -19,6 +19,7 @@
     slides: [],
     source: '正在检测…',
     course: '',
+    session: '',
     busy: false,
     mode: ''
   };
@@ -57,9 +58,89 @@
       $('.header-status-title') ||
       $('.course-title') ||
       $('h1');
-    const title = textOf(titleNode) || document.title.split(/\s+-\s+/)[0] || '问渠课程';
-    state.course = safePart(title.replace(/^回放\s*/, ''), '问渠课程');
+    let title = textOf(titleNode) || document.title.split(/\s+-\s+/)[0] || '';
+    title = safePart(title.replace(/^回放\s*/, ''), '');
+    // 泛站名（如 h1 的 问渠学堂）不作为课程名 → 视为缺失，由文件名/UI 走确定性回退
+    if (!title || title === '问渠学堂') return '';
+    state.course = title;
     return state.course;
+  }
+
+  // 会话元数据解析。优先级（已在认证页面核实）：
+  //   1) Vue $data.courseName / $data.subTitle（经 MAIN world 独立消息，不依赖幻灯片收集成败）
+  //   2) 目录当前播放项（.catalogue-item .current-play）→ 会话标签；document.title 去掉该后缀 → 课程名
+  //   3) 既有课程名回退链（拒绝泛站名 问渠学堂）
+  // 取不到就用空值（文件名/UI 走确定性回退），绝不猜测日期或节次。
+  async function resolveSessionMeta() {
+    let course = '';
+    let session = '';
+    try {
+      const result = await sendMessage({ type: 'WQXT_GET_PAGE_META' });
+      if (result?.ok && result.meta) {
+        course = String(result.meta.courseName || '').trim();
+        session = String(result.meta.subTitle || '').trim();
+      }
+    } catch {
+      // 元数据不可用 → 走回退
+    }
+    if (!session) {
+      const marker = $('.catalogue-item .current-play');
+      const item = marker ? marker.closest('.catalogue-item') : null;
+      session = item ? textOf($('.catalogue_name', item)) : '';
+    }
+    const title = String(document.title || '');
+    if (!course && session && title.endsWith(session)) {
+      course = title.slice(0, title.length - session.length);
+    }
+    if (!course) course = courseName();
+    course = safePart(String(course).replace(/^回放\s*/, ''), '');
+    if (course === '问渠学堂') course = '';
+    return { course, session: safePart(session, '') };
+  }
+
+  // 刷新 state 中的会话元数据（UI 与导出快照共用）。
+  // 同一 URL 内保守合并：新解析为空时保留既有非空值（既有值必然属于当前会话，
+  // 导航时会由 SPA 监听/守卫清空），避免把即将由重试补齐的元数据提前抹掉。
+  async function refreshSessionMeta() {
+    const meta = await resolveSessionMeta();
+    state.course = meta.course || state.course;
+    state.session = meta.session || state.session;
+    updatePanel();
+    return { course: state.course, session: state.session };
+  }
+
+  // 初次检测时 Vue 可能尚未挂载（元数据为空）→ 有界重试自动补齐，
+  // 用户无需手动点“重新检测”：最多 8 次、间隔 1 秒、导航立即放弃、拿到任一元数据即停。
+  let metaRetryActive = false; // 防重复：同一时间只允许一条重试链
+  const META_RETRY_MAX_ATTEMPTS = 8;
+  const META_RETRY_INTERVAL_MS = 1000;
+  async function ensureSessionMetaWithRetry() {
+    if (metaRetryActive) return;
+    metaRetryActive = true;
+    try {
+      const baselineUrl = location.href; // 重试链归属的会话基准
+      for (let attempt = 1; attempt <= META_RETRY_MAX_ATTEMPTS; attempt += 1) {
+        if (location.href !== baselineUrl) return; // 导航 → 立即放弃，绝不发布旧课程元数据
+        try {
+          const meta = await resolveSessionMeta();
+          if (location.href !== baselineUrl) return; // await 期间导航
+          if (meta.course || meta.session) {
+            state.course = meta.course || state.course;
+            state.session = meta.session || state.session;
+            updatePanel(); // 元数据就绪 → 后续 WQXT_STATUS 即包含最新值
+            return;
+          }
+        } catch {
+          // 单次失败继续下一轮
+        }
+        if (attempt < META_RETRY_MAX_ATTEMPTS) {
+          await new Promise((resolve) => setTimeout(resolve, META_RETRY_INTERVAL_MS));
+          if (location.href !== baselineUrl) return; // 等待期间导航
+        }
+      }
+    } finally {
+      metaRetryActive = false;
+    }
   }
 
   function parseJsonObject(value) {
@@ -304,11 +385,16 @@
     return false;
   }
 
+  let collectToken = 0; // 并发检测防护：仅最新一次检测允许提交结果
+
   async function collectSlides(showLog = false) {
+    const token = ++collectToken;
+    const collectUrl = location.href; // 检测发起时的页面：仅令牌现行还不够，URL 也必须未变
     const attempts = [];
 
     try {
       const vueSlides = await fromVue();
+      if (token !== collectToken || location.href !== collectUrl) return state.slides; // 过期结果不得提交
       if (vueSlides?.length) attempts.push({ source: '页面数据（原图）', slides: vueSlides });
     } catch (error) {
       console.debug('[问渠PPT] Vue 读取失败', error);
@@ -316,6 +402,7 @@
 
     try {
       const apiSlides = await fromApi();
+      if (token !== collectToken || location.href !== collectUrl) return state.slides;
       if (apiSlides?.length) attempts.push({ source: '课程接口（原图）', slides: apiSlides });
     } catch (error) {
       console.debug('[问渠PPT] 接口读取失败', error);
@@ -326,6 +413,18 @@
       if (domSlides?.length) attempts.push({ source: '左侧缩略图', slides: domSlides });
     } catch (error) {
       console.debug('[问渠PPT] DOM 读取失败', error);
+    }
+
+    // 会话元数据独立于幻灯片收集成败（延迟加载由后续检测或导出时再次刷新）
+    if (token === collectToken && location.href === collectUrl) {
+      try {
+        await refreshSessionMeta();
+      } catch {
+        // 元数据失败不影响收集
+      }
+      if (token !== collectToken || location.href !== collectUrl) return state.slides;
+      // 初次检测时 Vue 可能尚未挂载：有界重试自动补齐元数据（无需手动重新检测）
+      if (!state.course && !state.session) ensureSessionMetaWithRetry();
     }
 
     let chosen = attempts[0] || null;
@@ -358,6 +457,7 @@
     }
 
     if (!chosen) {
+      if (token !== collectToken || location.href !== collectUrl) return state.slides;
       state.slides = [];
       state.source = '未检测到 PPT';
       updatePanel();
@@ -365,6 +465,7 @@
       return [];
     }
 
+    if (token !== collectToken || location.href !== collectUrl) return state.slides; // 过期结果不得提交
     state.slides = dedupeAndSort(chosen.slides);
     state.source = chosen.source;
     updatePanel();
@@ -565,86 +666,209 @@
     return new Blob([...parts, ...centralParts, end], { type: 'application/zip' });
   }
 
-  async function downloadZip() {
-    if (state.busy) return;
-    await collectSlides();
-    if (!state.slides.length) {
-      log('没有可打包的幻灯片。', 'warn');
-      return;
-    }
+  // 导出期间的会话守卫：页面 URL 变化即视为课程/会话变化
+  function sessionChanged(exportUrl) {
+    return location.href !== exportUrl;
+  }
 
+  // 导出结束后，若检测被推迟（导出期间发生了导航），补检当前课程
+  let pendingRecollection = false;
+  function maybeRecollectAfterExport() {
+    if (!pendingRecollection) return;
+    pendingRecollection = false;
+    state.course = '';
+    state.session = '';
+    collectSlides();
+  }
+
+  async function downloadZip(enableDedupe) {
+    // 入口立即冻结本次导出选项
+    const dedupeEnabled = Boolean(enableDedupe);
+    // 在首个 await 之前同步占住 busy，防止并发导出
+    if (state.busy) return;
     state.busy = true;
     state.mode = 'zip';
     setBusy(true);
-    const total = state.slides.length;
-    const files = [];
-    let failed = 0;
+    // 会话标识在首个异步操作之前捕获，作为整个导出的归属基准
+    const exportUrl = location.href;
+    // 整个异步生命周期（含收集与去重器初始化）都在 try/finally 内
+    try {
+      await collectSlides();
 
-    for (let index = 0; index < state.slides.length; index += 1) {
-      const slide = state.slides[index];
-      setProgress(index + 1, total);
-      setStatus(`正在读取 ${index + 1}/${total}…`);
-      let blob = null;
-      try {
-        blob = await fetchImageBlob(slide.full);
-      } catch {
-        if (slide.thumb && slide.thumb !== slide.full) {
-          try {
-            blob = await fetchImageBlob(slide.thumb);
-          } catch {
-            blob = null;
+      // 收集完成后立即校验原始会话仍然有效：导航已发生则中止，绝不产出 ZIP
+      if (sessionChanged(exportUrl)) {
+        log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 ZIP）。', 'warn');
+        return;
+      }
+
+      // 在已验证会话内刷新并捕获元数据（文件名归属本次导出会话）
+      const meta = await refreshSessionMeta();
+      if (sessionChanged(exportUrl)) {
+        log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 ZIP）。', 'warn');
+        return;
+      }
+      const course = meta.course;
+      const session = meta.session;
+      const slides = state.slides.slice();
+      if (!slides.length) {
+        log('没有可打包的幻灯片。', 'warn');
+        return;
+      }
+      const dedupeApi = dedupeEnabled ? globalThis.WQXTDedupe : null;
+      const deduper = dedupeApi ? dedupeApi.createSlideDeduper() : null;
+      const total = slides.length;
+      const files = [];
+      let failed = 0;
+      const failedPages = []; // 读取失败的原始页序号（≠ 重复页，绝不混计）
+      let duplicated = 0;
+
+      for (let index = 0; index < slides.length; index += 1) {
+        // 异步操作前检查会话
+        if (sessionChanged(exportUrl)) {
+          log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 ZIP）。', 'warn');
+          return;
+        }
+        const slide = slides[index]; // 只遍历快照
+        setProgress(index + 1, total);
+        setStatus(`正在读取 ${index + 1}/${total}…`);
+        let blob = null;
+        let fromFull = false; // 出处追踪：本次图片是否成功取自原图地址
+        try {
+          blob = await fetchImageBlob(slide.full);
+          fromFull = true;
+        } catch {
+          if (slide.thumb && slide.thumb !== slide.full) {
+            try {
+              blob = await fetchImageBlob(slide.thumb);
+            } catch {
+              blob = null;
+            }
           }
         }
+        // 异步操作后再查一次（fetch 期间可能发生导航）
+        if (sessionChanged(exportUrl)) {
+          log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 ZIP）。', 'warn');
+          return;
+        }
+
+        if (!blob) {
+          failed += 1;
+          failedPages.push(index + 1);
+          continue;
+        }
+
+        const buffer = new Uint8Array(await blob.arrayBuffer());
+        if (!buffer.length) {
+          failed += 1;
+          failedPages.push(index + 1);
+          continue;
+        }
+
+        // 出处防护：只有"成功取回且地址不同于缩略图"的原图才参与内容去重。
+        // 缩略图兜底图片、以及 mapItem 用缩略图地址填充 full 的页面（full===thumb）
+        // 无法证明内容来自原图，一律保守保留，且不向去重器登记任何哈希。
+        const verifiedOriginal = deduper && fromFull && slide.thumb !== slide.full;
+        if (verifiedOriginal) {
+          let verdict = { keep: true };
+          try {
+            verdict = await deduper.consider({ bytes: buffer, mime: blob.type });
+          } catch {
+            // 校验流程异常 → 保留图片
+          }
+          if (!verdict.keep) {
+            duplicated += 1;
+            continue;
+          }
+        }
+
+        const ext = extensionFromMime(blob.type) || extensionFromUrl(slide.full);
+        // 编号：勾选去重时对实际写入的图片连续编号；未勾选时保持上游按原始页序编号（失败页留空洞）
+        const serial = dedupeEnabled ? files.length + 1 : index + 1;
+        files.push({
+          name: `slide-${String(serial).padStart(3, '0')}${ext}`,
+          data: buffer
+        });
       }
 
-      if (!blob) {
-        failed += 1;
-        continue;
+      // 生成 ZIP 前最后确认会话未变
+      if (sessionChanged(exportUrl)) {
+        log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 ZIP）。', 'warn');
+        return;
       }
 
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      if (!buffer.length) {
-        failed += 1;
-        continue;
+      if (!files.length) {
+        log('ZIP 打包失败：一张图片也没能读取。请改用“逐页截图”。', 'error');
+        return;
       }
-      const ext = extensionFromMime(blob.type) || extensionFromUrl(slide.full);
-      files.push({
-        name: `slide-${String(index + 1).padStart(3, '0')}${ext}`,
-        data: buffer
-      });
-    }
 
-    if (!files.length) {
-      log('ZIP 打包失败：一张图片也没能读取。请改用“逐页截图”。', 'error');
+      setStatus('正在生成 ZIP…');
+      const zip = makeZip(files);
+      // 文件名由纯函数模块统一生成（课程-会话 / 回退形态）
+      const exportName = globalThis.WQXTExportName || null;
+      const zipName = exportName
+        ? exportName.buildExportFilename({ course, session, kind: 'zip' })
+        : `${course || '问渠课程'}-PPT.zip`;
+      downloadBlob(zip, zipName);
+      if (dedupeEnabled) {
+        const failedNote = failed ? `，第 ${failedPages.join('、')} 页读取失败` : '';
+        log(
+          `ZIP 已生成：${files.length} 页` +
+          `${duplicated ? `，去除 ${duplicated} 张完全相同的重复页` : ''}` +
+          `${failedNote}。`,
+          failed ? 'warn' : 'ok'
+        );
+      } else {
+        log(`ZIP 已生成：${files.length} 页${failed ? `，${failed} 页读取失败` : ''}。`, failed ? 'warn' : 'ok');
+      }
+      setProgress(total, total);
+    } catch (error) {
+      // 任何意外错误都不能把扩展锁死在 busy 状态
+      log(`打包失败：${String(error?.message || error)}。可重试或改用“逐页截图”。`, 'error');
+    } finally {
       state.busy = false;
       state.mode = '';
       setBusy(false);
-      return;
+      maybeRecollectAfterExport();
     }
-
-    setStatus('正在生成 ZIP…');
-    const zip = makeZip(files);
-    downloadBlob(zip, `${courseName()}-PPT.zip`);
-    log(`ZIP 已生成：${files.length} 页${failed ? `，${failed} 页读取失败` : ''}。`, failed ? 'warn' : 'ok');
-    setProgress(total, total);
-    state.busy = false;
-    state.mode = '';
-    setBusy(false);
   }
 
-  async function captureAll() {
+  async function captureAll(enableDedupe) {
+    // 入口立即冻结选项，并在首个 await 之前同步占住 busy
+    const dedupeEnabled = Boolean(enableDedupe);
     if (state.busy) return;
     state.busy = true;
     state.mode = 'capture';
     setBusy(true);
     log('正在逐页截图，请不要操作页面…', 'info');
 
+    // 会话快照：原始 URL、去重器（元数据在会话校验后于 try 内捕获）
+    const exportUrl = location.href;
+    const dedupeApi = dedupeEnabled ? globalThis.WQXTDedupe : null;
+    const deduper = dedupeApi ? dedupeApi.createSlideDeduper() : null;
+    let duplicated = 0;
+    const failedPages = [];
+    let activeIndex = -1;
+    let course = '';
+    let session = '';
+
     try {
       await ensureSidebar();
-      const items = $$('.note-ppt_item');
+      // 在已验证会话内刷新并捕获元数据（文件名归属本次截图会话）
+      const meta = await refreshSessionMeta();
+      if (sessionChanged(exportUrl)) {
+        log('检测到课程页面已切换，本次截图已中止（避免生成混合课程的截图）。', 'warn');
+        return;
+      }
+      course = meta.course;
+      session = meta.session;
+      if (sessionChanged(exportUrl)) {
+        log('检测到课程页面已切换，本次截图已中止（避免生成混合课程的截图）。', 'warn');
+        return;
+      }
+      const items = $$('.note-ppt_item'); // 初始列表快照，导航后不重查
       if (!items.length) throw new Error('左侧 PPT 列表未展开');
 
-      const activeIndex = items.findIndex((item) => {
+      activeIndex = items.findIndex((item) => {
         const mask = $('.ppt_mask', item);
         return mask && getComputedStyle(mask).display !== 'none';
       });
@@ -652,11 +876,20 @@
       const total = items.length;
 
       for (let index = 0; index < total; index += 1) {
+        // 异步操作前检查会话
+        if (sessionChanged(exportUrl)) {
+          log('检测到课程页面已切换，本次截图已中止（避免生成混合课程的截图）。', 'warn');
+          return;
+        }
         setProgress(index + 1, total);
         setStatus(`正在截图 ${index + 1}/${total}…`);
-        const freshItems = $$('.note-ppt_item');
-        (freshItems[index] || items[index])?.click();
+        items[index]?.click(); // 只点击快照中的元素
         await sleep(650);
+        // 异步等待后再查一次（等待期间可能发生导航）
+        if (sessionChanged(exportUrl)) {
+          log('检测到课程页面已切换，本次截图已中止（避免生成混合课程的截图）。', 'warn');
+          return;
+        }
 
         const canvas = mainCanvas();
         let blob = null;
@@ -687,29 +920,235 @@
           }
         }
 
-        if (!blob) continue;
+        if (!blob) {
+          failedPages.push(index + 1);
+          continue;
+        }
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+
+        if (deduper) {
+          let verdict = { keep: true };
+          try {
+            verdict = await deduper.consider({ bytes, mime: blob.type });
+          } catch {
+            // 校验流程异常 → 保留图片
+          }
+          if (!verdict.keep) {
+            duplicated += 1;
+            continue;
+          }
+        }
+
         const actualExt = extensionFromMime(blob.type) || ext;
+        // 编号与 ZIP 打包一致：勾选去重 → 连续编号；未勾选 → 上游按原始页序编号
+        const serial = dedupeEnabled ? files.length + 1 : index + 1;
         files.push({
-          name: `slide-${String(index + 1).padStart(3, '0')}${actualExt}`,
-          data: new Uint8Array(await blob.arrayBuffer())
+          name: `slide-${String(serial).padStart(3, '0')}${actualExt}`,
+          data: bytes
         });
       }
 
-      if (activeIndex >= 0) {
-        const restoreItems = $$('.note-ppt_item');
-        (restoreItems[activeIndex] || items[activeIndex])?.click();
+      // 仅当原课程仍处于活动状态时才恢复原选中页
+      if (activeIndex >= 0 && !sessionChanged(exportUrl)) {
+        items[activeIndex]?.click();
       }
       if (!files.length) throw new Error('没有截到任何页面');
+      if (sessionChanged(exportUrl)) {
+        log('检测到课程页面已切换，本次截图已中止（避免生成混合课程的截图）。', 'warn');
+        return;
+      }
 
       setStatus('正在生成 ZIP…');
-      downloadBlob(makeZip(files), `${courseName()}-PPT-截图.zip`);
-      log(`逐页截图完成：${files.length}/${total} 页。`, 'ok');
+      // 文件名由纯函数模块统一生成（课程-会话-截图 / 回退形态）
+      const exportName = globalThis.WQXTExportName || null;
+      const shotName = exportName
+        ? exportName.buildExportFilename({ course, session, kind: 'screenshot' })
+        : `${course || '问渠课程'}-PPT-截图.zip`;
+      downloadBlob(makeZip(files), shotName);
+      if (dedupeEnabled) {
+        const failedNote = failedPages.length ? `，第 ${failedPages.join('、')} 页截图失败` : '';
+        log(
+          `逐页截图完成：${files.length}/${total} 页` +
+          `${duplicated ? `，去除 ${duplicated} 张完全相同的重复页` : ''}` +
+          `${failedNote}。`,
+          failedPages.length ? 'warn' : 'ok'
+        );
+      } else {
+        log(`逐页截图完成：${files.length}/${total} 页。`, 'ok');
+      }
     } catch (error) {
       log(`逐页截图失败：${String(error?.message || error)}`, 'error');
     } finally {
       state.busy = false;
       state.mode = '';
       setBusy(false);
+      maybeRecollectAfterExport();
+    }
+  }
+
+  /* ---------- PDF 导出 ---------- */
+
+  // 与 downloadZip 同一套生命周期：冻结选项 → busy → 会话守卫 → 快照 → 逐页 → 生成 → finally 恢复
+  async function downloadPdf(enableDedupe) {
+    const dedupeEnabled = Boolean(enableDedupe);
+    if (state.busy) return;
+    state.busy = true;
+    state.mode = 'pdf';
+    setBusy(true);
+    const exportUrl = location.href;
+    try {
+      await collectSlides();
+      if (sessionChanged(exportUrl)) {
+        log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 PDF）。', 'warn');
+        return;
+      }
+
+      const meta = await refreshSessionMeta();
+      if (sessionChanged(exportUrl)) {
+        log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 PDF）。', 'warn');
+        return;
+      }
+      const course = meta.course;
+      const session = meta.session;
+      const slides = state.slides.slice();
+      if (!slides.length) {
+        log('没有可导出的幻灯片。', 'warn');
+        return;
+      }
+
+      const pdfDocApi = globalThis.WQXTPdfDoc || null;
+      const imageApi = globalThis.WQXTImageToPdf || null;
+      if (!pdfDocApi || !imageApi) {
+        log('PDF 模块未加载，无法导出 PDF。', 'error');
+        return;
+      }
+      const builder = await pdfDocApi.createPdfBuilder();
+      const dedupeApi = dedupeEnabled ? globalThis.WQXTDedupe : null;
+      const deduper = dedupeApi ? dedupeApi.createSlideDeduper() : null;
+      const total = slides.length;
+      const failedPages = []; // 读取/转换失败的原始页序号（≠ 重复页，绝不混计）
+      let duplicated = 0;
+      let animatedPages = 0;
+
+      for (let index = 0; index < slides.length; index += 1) {
+        // 异步操作前检查会话
+        if (sessionChanged(exportUrl)) {
+          log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 PDF）。', 'warn');
+          return;
+        }
+        const slide = slides[index]; // 只遍历快照
+        setProgress(index + 1, total);
+        setStatus(`正在读取 ${index + 1}/${total}…`);
+        let blob = null;
+        let fromFull = false;
+        try {
+          blob = await fetchImageBlob(slide.full);
+          fromFull = true;
+        } catch {
+          if (slide.thumb && slide.thumb !== slide.full) {
+            try {
+              blob = await fetchImageBlob(slide.thumb);
+            } catch {
+              blob = null;
+            }
+          }
+        }
+        // 异步操作后再查一次（fetch 期间可能发生导航）
+        if (sessionChanged(exportUrl)) {
+          log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 PDF）。', 'warn');
+          return;
+        }
+
+        if (!blob) {
+          failedPages.push(index + 1);
+          continue;
+        }
+        const buffer = new Uint8Array(await blob.arrayBuffer());
+        if (!buffer.length) {
+          failedPages.push(index + 1);
+          continue;
+        }
+
+        // 出处防护与 ZIP 一致：仅成功取回且异于缩略图地址的原图参与去重（判定用原始字节）
+        const verifiedOriginal = deduper && fromFull && slide.thumb !== slide.full;
+        if (verifiedOriginal) {
+          let verdict = { keep: true };
+          try {
+            verdict = await deduper.consider({ bytes: buffer, mime: blob.type });
+          } catch {
+            // 校验流程异常 → 保留图片
+          }
+          if (!verdict.keep) {
+            duplicated += 1;
+            continue;
+          }
+        }
+
+        // 转换 + 嵌入：任一步失败即计为该页失败，不产生空白页
+        let prepared = null;
+        try {
+          prepared = await imageApi.prepare({ bytes: buffer, mime: blob.type });
+        } catch {
+          failedPages.push(index + 1);
+          continue;
+        }
+        try {
+          await builder.addImage({ bytes: prepared.bytes, format: prepared.format });
+          if (prepared.animated) animatedPages += 1;
+        } catch {
+          // 直嵌失败（损坏/极少数解析差异）→ 尝试浏览器解码转 PNG 兜底；仍失败计失败页
+          if (!prepared.direct) {
+            failedPages.push(index + 1);
+            continue;
+          }
+          try {
+            const converted = await prepared.convertToPng();
+            await builder.addImage({ bytes: converted.bytes, format: converted.format });
+          } catch {
+            failedPages.push(index + 1);
+            continue;
+          }
+        }
+      }
+
+      // 生成 PDF 前最后确认会话未变
+      if (sessionChanged(exportUrl)) {
+        log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 PDF）。', 'warn');
+        return;
+      }
+      if (!builder.pageCount) {
+        log('PDF 导出失败：一张图片也没能处理。请改用“逐页截图”。', 'error');
+        return;
+      }
+
+      setStatus('正在生成 PDF…');
+      const exportName = globalThis.WQXTExportName || null;
+      const pdfName = exportName
+        ? exportName.buildExportFilename({ course, session, kind: 'pdf' })
+        : `${course || '问渠课程'}-PPT.pdf`;
+      const pdfBytes = await builder.save();
+      downloadBlob(new Blob([pdfBytes], { type: 'application/pdf' }), pdfName);
+      const failedNote = failedPages.length ? `，第 ${failedPages.join('、')} 页处理失败` : '';
+      const animatedNote = animatedPages ? `，动图页保留首帧（${animatedPages} 页）` : '';
+      if (dedupeEnabled) {
+        log(
+          `PDF 已生成：${builder.pageCount} 页` +
+          `${duplicated ? `，去除 ${duplicated} 张完全相同的重复页` : ''}` +
+          `${animatedNote}${failedNote}。`,
+          failedPages.length ? 'warn' : 'ok'
+        );
+      } else {
+        log(`PDF 已生成：${builder.pageCount} 页${animatedNote}${failedNote}。`, failedPages.length ? 'warn' : 'ok');
+      }
+      setProgress(total, total);
+    } catch (error) {
+      // 任何意外错误都不能把扩展锁死在 busy 状态
+      log(`PDF 导出失败：${String(error?.message || error)}。可重试或改用“逐页截图”。`, 'error');
+    } finally {
+      state.busy = false;
+      state.mode = '';
+      setBusy(false);
+      maybeRecollectAfterExport();
     }
   }
 
@@ -762,9 +1201,30 @@
           border: 1px solid rgba(83, 150, 255, .22); border-radius: 999px; padding: 3px 9px;
           max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
         }
+        .meta-line { display: flex; align-items: baseline; gap: 8px; padding: 0 14px 8px; min-height: 14px; }
+        .meta-course {
+          flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+          font-size: 11px; color: #8fa9c9; cursor: default;
+        }
+        .meta-session {
+          flex: 0 0 auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+          font-size: 10px; color: #6f87a4; cursor: default;
+        }
         .bar { height: 3px; margin: 0 14px 10px; background: rgba(255,255,255,.07); border-radius: 99px; overflow: hidden; }
         .bar i { display: block; width: 0%; height: 100%; background: linear-gradient(90deg, #3b8dff, #58e0c0); transition: width .25s ease; }
         .actions { display: grid; grid-template-columns: 1fr; gap: 8px; padding: 0 14px; }
+        .opt {
+          display: flex; gap: 7px; align-items: center;
+          font-size: 11px; color: #8fa9c9; cursor: pointer; user-select: none;
+          padding: 0 2px; margin-top: -2px;
+        }
+        .opt:hover { color: #bcd6ff; }
+        .opt input {
+          margin: 0; width: 12px; height: 12px; flex: 0 0 auto; cursor: pointer;
+          accent-color: #2f86ff;
+        }
+        .opt input:focus-visible { outline: 2px solid #7cb1ff; outline-offset: 2px; }
+        .opt input:disabled { cursor: not-allowed; }
         button {
           all: unset; cursor: pointer; text-align: center; border-radius: 9px;
           padding: 9px 10px; font-size: 12px; font-weight: 650; color: #dbe9ff;
@@ -812,9 +1272,17 @@
           <span class="pill" id="count">0 页</span>
           <span class="pill" id="source">检测中</span>
         </div>
+        <div class="meta-line">
+          <span class="meta-course" id="meta-course"></span>
+          <span class="meta-session" id="meta-session" hidden></span>
+        </div>
         <div class="bar"><i id="bar"></i></div>
         <div class="actions">
           <button class="primary" id="zip">打包下载 ZIP</button>
+          <label class="opt" title="仅去除内容完全相同的幻灯片，保留首次出现的页面。内容相似但不完全相同的幻灯片不会被去除。">
+            <input type="checkbox" id="dedupe">去除不同时间出现的相同幻灯片
+          </label>
+          <button id="pdf">下载 PDF</button>
           <button id="capture">逐页截图（打包下载失效时可使用此功能）</button>
         </div>
         <div class="foot">
@@ -836,9 +1304,13 @@
       sub: shadow.getElementById('sub'),
       count: shadow.getElementById('count'),
       source: shadow.getElementById('source'),
+      metaCourse: shadow.getElementById('meta-course'),
+      metaSession: shadow.getElementById('meta-session'),
       bar: shadow.getElementById('bar'),
       log: shadow.getElementById('log'),
       zip: shadow.getElementById('zip'),
+      dedupe: shadow.getElementById('dedupe'),
+      pdf: shadow.getElementById('pdf'),
       capture: shadow.getElementById('capture'),
       refresh: shadow.getElementById('refresh')
     };
@@ -851,8 +1323,9 @@
       els.mini.classList.add('hidden');
       els.panel.classList.remove('hidden');
     });
-    els.zip.addEventListener('click', () => downloadZip());
-    els.capture.addEventListener('click', () => captureAll());
+    els.zip.addEventListener('click', () => downloadZip(els.dedupe.checked));
+    els.pdf.addEventListener('click', () => downloadPdf(els.dedupe.checked));
+    els.capture.addEventListener('click', () => captureAll(els.dedupe.checked));
     els.refresh.addEventListener('click', async () => {
       log('正在重新检测…', 'info');
       setStatus('正在检测幻灯片…');
@@ -878,9 +1351,10 @@
 
   function setBusy(busy) {
     if (!els) return;
-    for (const button of [els.zip, els.capture, els.refresh]) {
+    for (const button of [els.zip, els.pdf, els.capture, els.refresh]) {
       button.disabled = busy;
     }
+    els.dedupe.disabled = busy; // 导出期间冻结并禁用选项
     if (!busy) setStatus(`${state.slides.length} 页 · ${state.source}`);
   }
 
@@ -889,6 +1363,12 @@
     els.count.textContent = `${state.slides.length} 页`;
     els.source.textContent = state.source;
     els.source.title = state.source;
+    // 课程名（左）/会话标签（右，缺失时隐藏）——textContent 安全渲染
+    els.metaCourse.textContent = state.course || '';
+    els.metaCourse.title = state.course || '';
+    els.metaSession.textContent = state.session || '';
+    els.metaSession.title = state.session || '';
+    els.metaSession.hidden = !state.session;
     if (!state.busy) setStatus(`${state.slides.length} 页 · ${state.source}`);
   }
 
@@ -900,22 +1380,44 @@
           ok: true,
           count: state.slides.length,
           source: state.source,
-          course: courseName(),
+          course: state.course,
+          session: state.session,
           busy: state.busy,
           version: VERSION
         });
         break;
       case 'WQXT_REFRESH':
+        if (state.busy) {
+          sendResponse({ ok: false, error: '已有导出在进行中，请等待完成' });
+          break;
+        }
         await collectSlides(true);
         sendResponse({ ok: true, count: state.slides.length, source: state.source });
         break;
       case 'WQXT_ZIP':
+        // 已有导出进行中时返回显式错误，而不是假成功
+        if (state.busy) {
+          sendResponse({ ok: false, error: '已有导出在进行中，请等待完成' });
+          break;
+        }
         sendResponse({ ok: true });
-        downloadZip();
+        downloadZip(Boolean(message.dedupe)); // 弹窗显式传递勾选状态
+        break;
+      case 'WQXT_PDF':
+        if (state.busy) {
+          sendResponse({ ok: false, error: '已有导出在进行中，请等待完成' });
+          break;
+        }
+        sendResponse({ ok: true });
+        downloadPdf(Boolean(message.dedupe));
         break;
       case 'WQXT_CAPTURE':
+        if (state.busy) {
+          sendResponse({ ok: false, error: '已有导出在进行中，请等待完成' });
+          break;
+        }
         sendResponse({ ok: true });
-        captureAll();
+        captureAll(Boolean(message.dedupe));
         break;
       default:
         sendResponse({ ok: false, error: '未知命令' });
@@ -926,7 +1428,7 @@
     if (!message || typeof message !== 'object') return false;
     if (!String(message.type || '').startsWith('WQXT_')) return false;
     if (message.type === 'WQXT_STATUS' || message.type === 'WQXT_REFRESH' ||
-        message.type === 'WQXT_ZIP' || message.type === 'WQXT_CAPTURE') {
+        message.type === 'WQXT_ZIP' || message.type === 'WQXT_PDF' || message.type === 'WQXT_CAPTURE') {
       handlePopupCommand(message, sendResponse);
       return true;
     }
@@ -954,12 +1456,18 @@
     };
     setTimeout(tick, 600);
 
-    // 页面是 SPA，切换课程/小节后重新检测
+    // 页面是 SPA，切换课程/小节后重新检测；导出进行中则推迟，避免替换导出快照
     let lastUrl = location.href;
     setInterval(() => {
       if (location.href === lastUrl) return;
       lastUrl = location.href;
+      if (state.busy) {
+        // 推迟新课程的检测，导出结束后由 maybeRecollectAfterExport 补检
+        pendingRecollection = true;
+        return;
+      }
       state.course = '';
+      state.session = '';
       collectSlides();
     }, 1500);
   }
