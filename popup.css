@@ -144,6 +144,37 @@ body { padding: 16px 16px 12px; }
   margin: 12px 0;
 }
 
+/* 去重选项：紧凑次要文字样式（类似条款勾选框），位于打包按钮下方 */
+.opt {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  padding: 0 2px;
+  margin-top: -2px;
+}
+
+.opt:hover { color: #bcd6ff; }
+
+.opt input {
+  margin: 0;
+  width: 12px;
+  height: 12px;
+  flex: 0 0 auto;
+  cursor: pointer;
+  accent-color: var(--blue);
+}
+
+.opt input:focus-visible {
+  outline: 2px solid #7cb1ff;
+  outline-offset: 2px;
+}
+
+.opt input:disabled { cursor: not-allowed; }
+
 button {
   all: unset;
   cursor: pointer;

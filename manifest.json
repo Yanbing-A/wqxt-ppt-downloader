@@ -37,6 +37,7 @@
         "https://classroom.wqxt.cdut.edu.cn/livingroom*"
       ],
       "js": [
+        "dedupe.js",
         "content.js"
       ],
       "run_at": "document_idle"
