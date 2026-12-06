@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "问渠学堂 PPT 下载器",
-  "version": "1.1.0",
-  "description": "把问渠学堂课程回放左侧的 PPT 一次性下载为图片，支持打包 ZIP。",
+  "version": "1.2.0",
+  "description": "把问渠学堂课程回放左侧的 PPT 一次性下载为图片，也可直接生成 .pptx。",
   "minimum_chrome_version": "102",
   "permissions": [
     "activeTab",
@@ -37,6 +37,7 @@
         "https://classroom.wqxt.cdut.edu.cn/livingroom*"
       ],
       "js": [
+        "pptx.js",
         "content.js"
       ],
       "run_at": "document_idle"

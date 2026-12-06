@@ -14,7 +14,7 @@
   if (window.__WQXT_PPT_DOWNLOADER__) return;
   window.__WQXT_PPT_DOWNLOADER__ = true;
 
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
   const state = {
     slides: [],
     source: '正在检测…',
@@ -632,6 +632,152 @@
     setBusy(false);
   }
 
+  /* ---------- 生成 PPTX（每页一张图） ---------- */
+
+  const PPTX_IMAGE_TYPES = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/gif': 'gif',
+    'image/bmp': 'bmp'
+  };
+
+  function imageSize(blob) {
+    return createImageBitmap(blob)
+      .then((bitmap) => {
+        const size = { width: bitmap.width, height: bitmap.height };
+        if (bitmap.close) bitmap.close();
+        return size;
+      })
+      .catch(() => new Promise((resolve) => {
+        const url = URL.createObjectURL(blob);
+        const img = new Image();
+        img.onload = () => {
+          resolve({ width: img.naturalWidth, height: img.naturalHeight });
+          URL.revokeObjectURL(url);
+        };
+        img.onerror = () => {
+          resolve({ width: 0, height: 0 });
+          URL.revokeObjectURL(url);
+        };
+        img.src = url;
+      }));
+  }
+
+  /* PowerPoint 对 webp/avif/svg 支持不稳，统一转成 PNG；png/jpg/gif/bmp 原样保留 */
+  async function toPptxImage(blob) {
+    const type = String(blob.type || '').toLowerCase();
+    const keep = PPTX_IMAGE_TYPES[type];
+    if (keep) {
+      const size = await imageSize(blob);
+      return {
+        data: new Uint8Array(await blob.arrayBuffer()),
+        ext: keep,
+        width: size.width,
+        height: size.height
+      };
+    }
+
+    const bitmap = await createImageBitmap(blob);
+    const width = bitmap.width;
+    const height = bitmap.height;
+    let pngBlob;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      canvas.getContext('2d').drawImage(bitmap, 0, 0);
+      pngBlob = await new Promise((resolve, reject) => {
+        canvas.toBlob((value) => {
+          if (value) resolve(value);
+          else reject(new Error('PNG 转换失败'));
+        }, 'image/png');
+      });
+    } finally {
+      if (bitmap.close) bitmap.close();
+    }
+
+    return {
+      data: new Uint8Array(await pngBlob.arrayBuffer()),
+      ext: 'png',
+      width,
+      height
+    };
+  }
+
+  async function downloadPptx() {
+    if (state.busy) return;
+    await collectSlides();
+    if (!state.slides.length) {
+      log('没有可转换的幻灯片。', 'warn');
+      return;
+    }
+
+    const builder = globalThis.WQXT_PPTX;
+    if (!builder || typeof builder.buildParts !== 'function') {
+      log('PPTX 组件没有加载成功，请在扩展管理页重新加载本扩展。', 'error');
+      return;
+    }
+
+    state.busy = true;
+    state.mode = 'pptx';
+    setBusy(true);
+    const total = state.slides.length;
+    const images = [];
+    let failed = 0;
+
+    for (let index = 0; index < state.slides.length; index += 1) {
+      const slide = state.slides[index];
+      setProgress(index + 1, total);
+      setStatus(`正在读取 ${index + 1}/${total}…`);
+      let blob = null;
+      try {
+        blob = await fetchImageBlob(slide.full);
+      } catch {
+        if (slide.thumb && slide.thumb !== slide.full) {
+          try {
+            blob = await fetchImageBlob(slide.thumb);
+          } catch {
+            blob = null;
+          }
+        }
+      }
+
+      if (!blob) {
+        failed += 1;
+        continue;
+      }
+
+      try {
+        images.push(await toPptxImage(blob));
+      } catch (error) {
+        console.debug('[问渠PPT] 图片转换失败', error);
+        failed += 1;
+      }
+    }
+
+    if (!images.length) {
+      log('PPTX 生成失败：一张图片也没能读取。请改用“逐页截图”。', 'error');
+      state.busy = false;
+      state.mode = '';
+      setBusy(false);
+      return;
+    }
+
+    try {
+      setStatus('正在生成 PPTX…');
+      const files = builder.buildParts(images);
+      downloadBlob(makeZip(files), `${courseName()}-PPT.pptx`);
+      log(`PPTX 已生成：${images.length} 页${failed ? `，${failed} 页读取失败` : ''}。`, failed ? 'warn' : 'ok');
+      setProgress(total, total);
+    } catch (error) {
+      log(`PPTX 生成失败：${String(error?.message || error)}`, 'error');
+    } finally {
+      state.busy = false;
+      state.mode = '';
+      setBusy(false);
+    }
+  }
+
   async function captureAll() {
     if (state.busy) return;
     state.busy = true;
@@ -814,7 +960,8 @@
         </div>
         <div class="bar"><i id="bar"></i></div>
         <div class="actions">
-          <button class="primary" id="zip">打包下载 ZIP</button>
+          <button class="primary" id="pptx">打包下载 PPTX（每页一张图）</button>
+          <button id="zip">打包下载 ZIP（图片）</button>
           <button id="capture">逐页截图（打包下载失效时可使用此功能）</button>
         </div>
         <div class="foot">
@@ -838,6 +985,7 @@
       source: shadow.getElementById('source'),
       bar: shadow.getElementById('bar'),
       log: shadow.getElementById('log'),
+      pptx: shadow.getElementById('pptx'),
       zip: shadow.getElementById('zip'),
       capture: shadow.getElementById('capture'),
       refresh: shadow.getElementById('refresh')
@@ -851,6 +999,7 @@
       els.mini.classList.add('hidden');
       els.panel.classList.remove('hidden');
     });
+    els.pptx.addEventListener('click', () => downloadPptx());
     els.zip.addEventListener('click', () => downloadZip());
     els.capture.addEventListener('click', () => captureAll());
     els.refresh.addEventListener('click', async () => {
@@ -878,7 +1027,7 @@
 
   function setBusy(busy) {
     if (!els) return;
-    for (const button of [els.zip, els.capture, els.refresh]) {
+    for (const button of [els.pptx, els.zip, els.capture, els.refresh]) {
       button.disabled = busy;
     }
     if (!busy) setStatus(`${state.slides.length} 页 · ${state.source}`);
@@ -909,6 +1058,10 @@
         await collectSlides(true);
         sendResponse({ ok: true, count: state.slides.length, source: state.source });
         break;
+      case 'WQXT_PPTX':
+        sendResponse({ ok: true });
+        downloadPptx();
+        break;
       case 'WQXT_ZIP':
         sendResponse({ ok: true });
         downloadZip();
@@ -926,7 +1079,8 @@
     if (!message || typeof message !== 'object') return false;
     if (!String(message.type || '').startsWith('WQXT_')) return false;
     if (message.type === 'WQXT_STATUS' || message.type === 'WQXT_REFRESH' ||
-        message.type === 'WQXT_ZIP' || message.type === 'WQXT_CAPTURE') {
+        message.type === 'WQXT_PPTX' || message.type === 'WQXT_ZIP' ||
+        message.type === 'WQXT_CAPTURE') {
       handlePopupCommand(message, sendResponse);
       return true;
     }
@@ -942,7 +1096,7 @@
       const slides = await collectSlides();
       if (slides.length) {
         setStatus(`${slides.length} 页 · ${state.source}`);
-        log(`已就绪：${slides.length} 页（${state.source}）。优先点“打包下载 ZIP”。`, 'ok');
+        log(`已就绪：${slides.length} 页（${state.source}）。优先点“打包下载 PPTX”。`, 'ok');
         return;
       }
       if (attempts < 15) {

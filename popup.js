@@ -9,6 +9,7 @@
     source: document.getElementById('source'),
     bar: document.getElementById('bar'),
     course: document.getElementById('course'),
+    pptx: document.getElementById('pptx'),
     zip: document.getElementById('zip'),
     capture: document.getElementById('capture'),
     refresh: document.getElementById('refresh'),
@@ -24,7 +25,7 @@
 
   function setBusy(value) {
     busy = value;
-    for (const button of [els.zip, els.capture, els.refresh]) {
+    for (const button of [els.pptx, els.zip, els.capture, els.refresh]) {
       button.disabled = value;
     }
   }
@@ -79,7 +80,9 @@
       setStatus(result.error || '命令发送失败', 'err');
       return;
     }
-    if (message.type === 'WQXT_ZIP') {
+    if (message.type === 'WQXT_PPTX') {
+      setStatus('正在生成 PPTX，进度会显示在页面右下角', 'ok');
+    } else if (message.type === 'WQXT_ZIP') {
       setStatus('正在打包，进度会显示在页面右下角', 'ok');
     } else if (message.type === 'WQXT_CAPTURE') {
       setStatus('正在逐页截图，请不要操作页面', 'ok');
@@ -88,6 +91,7 @@
     }
   }
 
+  els.pptx.addEventListener('click', () => command({ type: 'WQXT_PPTX' }, '正在启动生成…'));
   els.zip.addEventListener('click', () => command({ type: 'WQXT_ZIP' }, '正在启动打包…'));
   els.capture.addEventListener('click', () => command({ type: 'WQXT_CAPTURE' }, '正在启动截图…'));
   els.refresh.addEventListener('click', () => command({ type: 'WQXT_REFRESH' }, '正在重新检测…'));
