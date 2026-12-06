@@ -18,7 +18,8 @@ https://classroom.wqxt.cdut.edu.cn/livingroom?course_id=...&sub_id=...
 
 ## 功能
 
-- **打包下载 ZIP**：把整节课的幻灯片打包成一个 ZIP（图片按页编号）。
+- **打包下载 ZIP**：把整节课的幻灯片打包成一个 ZIP（图片按页编号），文件名自动带上课程名与会话标签，例如 `岩浆岩岩石学(B)-2026-10-10第5-6节.zip`。
+- **课程/会话元数据展示**：面板与弹窗同一行展示课程名（左）与会话标签（右，缺失时隐藏）。
 - **可选的保守内容去重**：面板/弹窗里有「去除不同时间出现的相同幻灯片」勾选框，**默认关闭**；勾选后打包时会自动去掉能证明内容完全相同的重复页（详见下文「保守去重说明」）。不勾选时下载行为与原版完全一致。
 - **逐页截图（打包下载失效时可使用此功能）**：当页面只提供缩略图或原图接口不可用时，自动逐页点击左侧缩略图并截图。
 - 自动检测课程页，右下角默认显示一个小「PPT」按钮，点开才是下载面板，不会遮挡视频；扩展弹窗里也能操作。
@@ -53,11 +54,15 @@ Chrome 的安装方式相同，地址是 `chrome://extensions/`。
 3. 点 **打包下载 ZIP**。
 4. ZIP 会直接保存到浏览器下载目录。
 
-ZIP 文件名：
+ZIP 文件名自动由课程名与会话标签生成（两者都取自当前回放页的实时数据）：
 
 ```text
-<课程名>-PPT.zip
+岩浆岩岩石学(B)-2026-10-10第5-6节.zip          # 课程与会话齐全
+岩浆岩岩石学(B)-PPT.zip                        # 会话标签缺失时（保持旧命名）
+问渠课程-PPT.zip                               # 课程与会话都缺失时（确定性回退）
 ```
+
+逐页截图的 ZIP 同理，追加 `-截图` 后缀（例如 `岩浆岩岩石学(B)-2026-10-10第5-6节-截图.zip`）。
 
 ZIP 内的图片按页编号：
 
@@ -128,15 +133,16 @@ slide-002.png
 ### 自动化测试（Node，零依赖）
 
 ```bash
-node --test tests/dedupe.test.js tests/wiring.test.js tests/runtime.test.js   # 63 个用例
+node --test tests/dedupe.test.js tests/export-name.test.js tests/wiring.test.js tests/runtime.test.js   # 86 个用例
 node tests/browser/run.js                               # 真实浏览器验证（需要本机装有 Edge 或 Chrome）
 ```
 
 覆盖范围：
 
 - `tests/dedupe.test.js`（35 用例）：SHA-256 标准向量与 `node:crypto` 交叉验证、字节/像素去重判定、动图与半透明保护、损坏格式保守处理、哈希/解码失败兜底、超大图守卫（mock 解码 API 证明不建画布且 `close()` 必达）、导出会话隔离等；
-- `tests/wiring.test.js`（22 用例）：源代码契约测试——勾选框默认状态与位置、选项经弹窗命令显式传递、导出开始时冻结、**busy 在首个 await 前同步占住（快速重复点击防护）**、**会话 URL 在收集前捕获并在收集后立即校验**、**不可变导出快照与快照课程命名**、**URL 会话守卫中止导出**、**SPA 导航期间推迟收集**、**collectSlides 过期结果不提交**、**已有导出时命令返回显式错误**、**弹窗轮询与失联恢复**、**缩略图出处防护**、编号双模式、失败页与重复页分计数、try/finally 恢复 busy、无新增权限与偏好存储；
-- `tests/runtime.test.js`（6 用例）：**可执行运行时回归**——在 vm 沙箱中加载真实 `dedupe.js` + `content.js`，以模拟依赖（chrome.runtime、fetch、可变 location.href）驱动 `downloadZip` 实际运行：收集期间导航不产出 ZIP 且 busy 恢复、相同缩略图兜底/兜底与原图互撞均保留、已验证相同原图仅保留首张、去重关闭保持上游行为；
+- `tests/export-name.test.js`（10 用例）：导出文件名纯函数——中文与合法标点保留、Windows 非法字符/保留设备名/尾部点空格清洗、长度截断不破坏 Unicode（按码点）、三种导出形态、缺会话/全缺回退、同课程不同会话、确定性；
+- `tests/wiring.test.js`（24 用例）：源代码契约测试——勾选框默认状态与位置、选项经弹窗命令显式传递、导出开始时冻结、**busy 在首个 await 前同步占住（快速重复点击防护）**、**会话 URL 在收集前捕获并在收集后立即校验**、**不可变导出快照**、**URL 会话守卫中止导出**、**SPA 导航期间推迟收集**、**collectSlides 过期结果不提交**、**已有导出时命令返回显式错误**、**弹窗轮询与失联恢复**、**缩略图出处防护**、**元数据 UI 双端 textContent 安全渲染**、编号双模式、失败页与重复页分计数、try/finally 恢复 busy、无新增权限与偏好存储；
+- `tests/runtime.test.js`（17 用例）：**可执行运行时回归**——在 vm 沙箱中加载真实 `dedupe.js` + `export-name.js` + `content.js`，以模拟依赖（chrome.runtime、fetch、可变 location.href）驱动 `downloadZip`/`captureAll` 实际运行：收集期间导航不产出 ZIP 且 busy 恢复、相同缩略图兜底/兜底与原图互撞均保留、已验证相同原图仅保留首张、去重关闭保持上游行为、**Vue 元数据 → 文件名与 STATUS 一致**、**目录当前项 + 标题后缀剥离回退**、**泛站名拒绝**、**元数据延迟加载**、**截图文件名**；
 - `tests/browser/run.js`：在**真实 Edge/Chrome** 中执行 `dedupe.js` 默认实现（Web Crypto + createImageBitmap + OffscreenCanvas），对合成夹具（全部为程序生成，不访问任何真实课程内容）验证 16 项，包括跨编码像素去重、EXIF orientation=6 方向旋转生效、半透明/APNG/损坏图保护。最近一次运行：**16/16 通过**。
 
 契约测试验证的是源代码关键接线，运行期行为（连续点击、导航时机、弹窗与面板联动）已由 `runtime.test.js` 部分覆盖，其余仍需按下方手动清单在浏览器中人工确认；Node 测试不冒充浏览器覆盖。
@@ -158,6 +164,7 @@ node tests/browser/run.js                               # 真实浏览器验证�
 9. **导出中途切换课程**：打包进行中在浏览器里导航到另一节回放，导出应立即中止并提示"已中止"，不会生成混合课程的 ZIP；导出结束后面板自动重新检测新课程。
 10. **快速重复发起**：导出进行中再次点打包/截图按钮、或在弹窗里再点一次，应被拒绝并提示"已有导出在进行中"，下载目录中不会出现第二个 ZIP。
 11. **弹窗与面板联动**：从页面面板发起导出后打开扩展弹窗，弹窗应显示忙碌并持续跟踪；导出结束后弹窗控件自动恢复。关闭课程页面后，弹窗控件也应恢复可用（提示失去连接）。
+12. **元数据展示与文件名**：面板与弹窗状态区下方应显示课程名（左）与会话标签（右，缺失时隐藏）；导出的 ZIP 文件名形如 `课程名-会话标签.zip`；长课程名以省略号截断显示、悬停可看全文，两侧不重叠。
 
 ## 常见问题
 
@@ -184,6 +191,8 @@ node tests/browser/run.js                               # 真实浏览器验证�
 
 - `content.js` / `background.js`
   - content script 在隔离世界看不到页面挂在 DOM 上的 `__vue__`，因此由 background 用 `chrome.scripting.executeScript({world:'MAIN'})` 注入读取 Vue 组件树，找 `pptList` / `pptData`，读取 `pptimgurl`、`pptthumb`、`switchTime`。
+  - 课程/会话元数据（PR2）：background 另提供独立消息 `WQXT_GET_PAGE_META`（MAIN world 注入 `extractPageMetaInPage`），读取已认证页面核实的 `.living-page-wrapper` 之 `__vue__.$data.courseName / subTitle`；与幻灯片提取相互独立，幻灯片不可用时元数据仍可返回。
+  - 元数据解析优先级（content.js `resolveSessionMeta`）：① Vue `courseName`/`subTitle` → ② 目录当前播放项（`.catalogue-item .current-play` 的 `.catalogue_name`）提供会话标签、`document.title` 去掉该后缀得到课程名 → ③ 既有课程名回退链；泛站名 `问渠学堂` 不作为课程名；取不到即为空，文件名/UI 走确定性回退，绝不猜测日期或节次。SPA 导航会清空元数据并由守卫防止过期提交。初次检测时 Vue 可能尚未挂载：元数据带**有界重试**（最多 8 次、间隔 1 秒、导航立即放弃、拿到即停）自动补齐，无需手动点"重新检测"。
   - 调同源接口：
 
     ```text
@@ -193,6 +202,7 @@ node tests/browser/run.js                               # 真实浏览器验证�
     返回 `data.list[].content` 是 JSON 字符串，里面同样有 `pptimgurl` / `pptthumb`。
   - DOM 兜底选择器：`.note-ppt_item`、`.ppt_order`、`.ppt_time`、`img`。
   - 页面画布兜底：左侧 canvas / `#ppt_canvas`。
+- `export-name.js` 导出文件名纯函数模块（`buildExportFilename`）：单一入口生成 ZIP/截图（及未来 PDF）文件名；保留中文与合法标点、清洗 Windows 非法字符与保留设备名、去除尾部点空格、按码点截断且超长时优先收缩课程段；元数据缺失时使用确定性回退（`问渠课程-PPT.zip` 等）。
 - `background.js`
   - 提供 `WQXT_FETCH_IMAGE`，在页面 fetch 跨域失败时代取图片，只在本机内存里转换为 data URL；
   - 不再申请 `downloads` 权限，ZIP 由页面内 Blob + `<a download>` 触发，只产生一个下载文件。
@@ -215,6 +225,7 @@ wqxt-ppt-downloader/
 ├── background.js
 ├── content.js
 ├── dedupe.js          # 保守内容去重（SHA-256 + 像素比对）
+├── export-name.js     # 导出文件名纯函数（课程-会话命名与回退）
 ├── popup.html
 ├── popup.css
 ├── popup.js
@@ -226,8 +237,9 @@ wqxt-ppt-downloader/
 │   └── icon128.png
 └── tests/             # 自动化测试（Node 内置框架，零依赖）
     ├── dedupe.test.js       # 去重核心 35 用例
-    ├── wiring.test.js       # 导出选项与生命周期契约 22 用例
-    ├── runtime.test.js      # 运行时回归 6 用例（vm 沙箱驱动真实 downloadZip）
+    ├── export-name.test.js  # 导出文件名纯函数 10 用例
+    ├── wiring.test.js       # 导出选项与生命周期契约 24 用例
+    ├── runtime.test.js      # 运行时回归 17 用例（vm 沙箱驱动真实 downloadZip/captureAll）
     ├── helpers/
     │   ├── png.js         # 纯 JS PNG/APNG 构造器
     │   └── png-decode.js  # 纯 JS PNG 解码器

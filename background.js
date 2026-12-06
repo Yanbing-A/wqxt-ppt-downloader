@@ -129,6 +129,23 @@ function extractVueSlidesInPage() {
   return null;
 }
 
+/* 在页面主世界（MAIN world）读取课程/会话元数据。
+ * 与幻灯片提取相互独立：即使 pptList 不可用，元数据仍可返回。
+ * 已认证页面核实的字段：.living-page-wrapper 的 __vue__ 之 $data.courseName / $data.subTitle。
+ * 该函数会被序列化，不能引用外部变量。 */
+function extractPageMetaInPage() {
+  const textOf = (value) => String(value ?? '').trim();
+  const meta = { courseName: '', subTitle: '' };
+  try {
+    const vm = document.querySelector('.living-page-wrapper')?.__vue__;
+    meta.courseName = textOf(vm?.$data?.courseName);
+    meta.subTitle = textOf(vm?.$data?.subTitle);
+  } catch (error) {
+    // Vue 不可用时返回空值，由 content script 走 DOM/标题回退
+  }
+  return meta;
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== 'object') return false;
 
@@ -155,6 +172,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: true, slides });
         } else {
           sendResponse({ ok: false, error: '页面中没有找到 PPT 数据' });
+        }
+      }
+    );
+    return true;
+  }
+
+  if (message.type === 'WQXT_GET_PAGE_META') {
+    const tabId = sender?.tab?.id;
+    if (!tabId) {
+      sendResponse({ ok: false, error: '没有可注入的标签页' });
+      return false;
+    }
+    chrome.scripting.executeScript(
+      { target: { tabId }, world: 'MAIN', func: extractPageMetaInPage },
+      (results) => {
+        if (chrome.runtime.lastError) {
+          sendResponse({ ok: false, error: chrome.runtime.lastError.message });
+          return;
+        }
+        const meta = results?.[0]?.result;
+        if (meta) {
+          sendResponse({ ok: true, meta });
+        } else {
+          sendResponse({ ok: false, error: '页面元数据不可用' });
         }
       }
     );

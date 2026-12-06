@@ -1,10 +1,11 @@
 /* 运行时回归测试：node tests/runtime.test.js
  *
- * 在 vm 沙箱中加载真实的 dedupe.js 与 content.js，用模拟依赖
- * （chrome.runtime、fetch、DOM stub、可变 location.href）驱动 downloadZip 实际执行。
- * 覆盖两处已确认缺陷的行为级回归：
+ * 在 vm 沙箱中加载真实的 dedupe.js、export-name.js 与 content.js，用模拟依赖
+ * （chrome.runtime、fetch、DOM stub、可变 location.href）驱动 downloadZip/captureAll 实际执行。
+ * 覆盖已确认缺陷与 META-1 元数据行为：
  *  1) 收集期间发生导航 → 不产出 ZIP、busy 恢复、过期结果不提交；
- *  2) 缩略图兜底/出处不明的图片不得参与内容去重（保守保留）。 */
+ *  2) 缩略图兜底/出处不明的图片不得参与内容去重（保守保留）；
+ *  3) 课程/会话元数据 → ZIP/截图文件名、STATUS 一致性、回退与泛站名拒绝。 */
 'use strict';
 
 const test = require('node:test');
@@ -17,6 +18,7 @@ const { buildPng, solidRgba } = require('./helpers/png.js');
 
 const root = path.join(__dirname, '..');
 const dedupeSrc = fs.readFileSync(path.join(root, 'dedupe.js'), 'utf8');
+const exportNameSrc = fs.readFileSync(path.join(root, 'export-name.js'), 'utf8');
 const contentSrc = fs.readFileSync(path.join(root, 'content.js'), 'utf8');
 
 const URL_A = 'https://classroom.wqxt.cdut.edu.cn/livingroom?course_id=A&sub_id=1';
@@ -60,7 +62,7 @@ function makeElement(recorded, tag) {
     appendChild(child) { return child; },
     remove() {},
     addEventListener(type, fn) { (el._listeners[type] ||= []).push(fn); },
-    click() { el._listeners.click.forEach((fn) => fn()); },
+    click() { (el._listeners.click || []).forEach((fn) => fn()); },
     attachShadow() {
       return { innerHTML: '', getElementById: () => makeElement(recorded, 'div') };
     },
@@ -77,9 +79,17 @@ function makeElement(recorded, tag) {
   return el;
 }
 
-function createHarness({ initialUrl = URL_A } = {}) {
+function createHarness({ initialUrl = URL_A, capture = null, timers = false } = {}) {
   const recorded = { downloadFilenames: [], fetchCalls: [], objectUrls: [] };
-  const harness = { vueSlides: null, fetchBehavior: null, locationHref: initialUrl };
+  const harness = {
+    vueSlides: null,
+    fetchBehavior: null,
+    pageMeta: null,         // Vue 元数据桩：null（不可用）/ 对象 / () => 对象
+    catalogueSession: null, // 目录当前项会话标签桩（.catalogue_name）
+    title: '',              // document.title 桩
+    locationHref: initialUrl
+  };
+  const HTMLCanvasElementStub = class HTMLCanvasElement {};
 
   class SandboxURL extends URL {
     static createObjectURL(blob) { recorded.objectUrls.push(blob); return 'blob:mock'; }
@@ -100,6 +110,13 @@ function createHarness({ initialUrl = URL_A } = {}) {
             cb({ ok: false, error: '页面中没有找到 PPT 数据' });
             return;
           }
+          if (message && message.type === 'WQXT_GET_PAGE_META') {
+            // 元数据桩：与幻灯片收集相互独立，支持回调内改写 location
+            const provided = typeof harness.pageMeta === 'function' ? harness.pageMeta() : harness.pageMeta;
+            if (provided) { cb({ ok: true, meta: provided }); return; }
+            cb({ ok: false, error: '页面元数据不可用' });
+            return;
+          }
           if (message && message.type === 'WQXT_FETCH_IMAGE') {
             cb({ ok: false, error: '模拟：后台代取不可用' });
             return;
@@ -111,11 +128,24 @@ function createHarness({ initialUrl = URL_A } = {}) {
   };
 
   const document = {
-    title: '课程A 回放 - 问渠学堂',
+    get title() { return harness.title || ''; },
     documentElement: makeElement(recorded, 'html'),
     body: makeElement(recorded, 'body'),
-    querySelector: () => null,
-    querySelectorAll: () => [],
+    querySelector(selector) {
+      if (selector === '.catalogue-item .current-play' && harness.catalogueSession) {
+        return {
+          closest: (sel) => (sel === '.catalogue-item' ? {
+            querySelector: (inner) => (inner === '.catalogue_name' ? { textContent: harness.catalogueSession } : null)
+          } : null)
+        };
+      }
+      if (selector === '#ppt_canvas' && harness.canvas) return harness.canvas;
+      return null;
+    },
+    querySelectorAll(selector) {
+      if (selector === '.note-ppt_item' && harness.captureItems) return harness.captureItems;
+      return [];
+    },
     createElement: (tag) => makeElement(recorded, tag)
   };
 
@@ -125,10 +155,16 @@ function createHarness({ initialUrl = URL_A } = {}) {
     DataView, ArrayBuffer, TextEncoder, Blob: MockBlob, crypto: webcrypto,
     // URL 需要静态 createObjectURL（downloadBlob 使用），并保留 new URL(raw, base) 能力
     URL: SandboxURL, URLSearchParams,
-    HTMLCanvasElement: class HTMLCanvasElement {},
+    HTMLCanvasElement: HTMLCanvasElementStub,
     HTMLImageElement: class HTMLImageElement {},
     console: { debug() {}, log() {}, warn() {}, error() {} },
-    setTimeout: () => 0,       // 沙箱内不驱动定时器（init 的 tick / SPA 监听）
+    setTimeout: (fn, delay) => {
+      // 默认不驱动沙箱定时器（init 的 tick / SPA 监听）；截图用例需要 sleep(650) 真实推进
+      if (!timers) return 0;
+      const t = setTimeout(() => fn(), Math.min(delay || 0, 50));
+      if (typeof t.unref === 'function') t.unref();
+      return t;
+    },
     setInterval: () => 0,
     clearTimeout() {},
     clearInterval() {},
@@ -150,8 +186,18 @@ function createHarness({ initialUrl = URL_A } = {}) {
     }
   };
 
+  // 截图导出夹具：#ppt_canvas 返回真实 instanceof 的画布桩
+  if (capture) {
+    harness.canvas = new HTMLCanvasElementStub();
+    harness.canvas.width = 100;
+    harness.canvas.height = 60;
+    harness.canvas.toBlob = (cb, type) => cb(new MockBlob([capture], { type: type || 'image/png' }));
+    harness.captureItems = [makeElement(recorded, 'li')];
+  }
+
   vm.createContext(sandbox);
   vm.runInContext(dedupeSrc, sandbox, { filename: 'dedupe.js' });
+  vm.runInContext(exportNameSrc, sandbox, { filename: 'export-name.js' });
   vm.runInContext(contentSrc, sandbox, { filename: 'content.js' });
 
   const sendCommand = (message) => new Promise((resolve) => {
@@ -319,4 +365,229 @@ test('运行时回归：缩略图出处页面（full===thumb，mapItem 填充）
     ['slide-001.png', 'slide-002.png'],
     '出处不明的缩略图内容不得参与内容去重'
   );
+});
+
+/* ---------- META-1：课程/会话元数据与导出文件名 ---------- */
+
+const META = { courseName: '岩浆岩岩石学(B)', subTitle: '2026-10-10第5-6节' };
+
+test('运行时回归：Vue 元数据 → ZIP 文件名与 STATUS 会话一致', async () => {
+  const h = createHarness();
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  h.harness.pageMeta = META;
+  const bytes1 = pngBytes([10, 20, 30]);
+  const bytes2 = pngBytes([40, 50, 60]);
+  h.harness.fetchBehavior = async (url) => {
+    if (url === ORIG1) return { ok: true, blob: async () => new MockBlob([bytes1], { type: 'image/png' }) };
+    if (url === ORIG2) return { ok: true, blob: async () => new MockBlob([bytes2], { type: 'image/png' }) };
+    throw new Error('模拟：未知地址');
+  };
+
+  await h.sendCommand({ type: 'WQXT_ZIP', dedupe: true });
+  const status = await h.waitUntilIdle();
+  assert.equal(status.busy, false);
+  assert.equal(status.course, '岩浆岩岩石学(B)', 'STATUS 应展示课程名');
+  assert.equal(status.session, '2026-10-10第5-6节', 'STATUS 应展示会话标签');
+  assert.deepEqual(
+    h.recorded.downloadFilenames,
+    ['岩浆岩岩石学(B)-2026-10-10第5-6节.zip'],
+    '导出文件名必须与 STATUS 元数据一致'
+  );
+});
+
+test('运行时回归：Vue 不可用时走目录当前项 + 标题后缀剥离', async () => {
+  const h = createHarness();
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  h.harness.pageMeta = null; // Vue 元数据不可用
+  h.harness.catalogueSession = '2026-10-10第5-6节';
+  h.harness.title = '岩浆岩岩石学(B)2026-10-10第5-6节';
+  h.harness.fetchBehavior = async (url) => {
+    if (url === ORIG1) return { ok: true, blob: async () => new MockBlob([pngBytes([1, 2, 3])], { type: 'image/png' }) };
+    throw new Error('模拟：未知地址');
+  };
+
+  await h.sendCommand({ type: 'WQXT_ZIP', dedupe: true });
+  const status = await h.waitUntilIdle();
+  assert.equal(status.course, '岩浆岩岩石学(B)', '标题去掉会话后缀应得到课程名');
+  assert.equal(status.session, '2026-10-10第5-6节', '目录当前项应提供会话标签');
+  assert.deepEqual(h.recorded.downloadFilenames, ['岩浆岩岩石学(B)-2026-10-10第5-6节.zip']);
+});
+
+test('运行时回归：泛站名 问渠学堂 不作为课程名 → 确定性回退', async () => {
+  const h = createHarness();
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  h.harness.pageMeta = { courseName: '问渠学堂', subTitle: '2026-10-10第5-6节' };
+  h.harness.title = '问渠学堂2026-10-10第5-6节';
+  h.harness.fetchBehavior = async (url) => {
+    if (url === ORIG1) return { ok: true, blob: async () => new MockBlob([pngBytes([7, 7, 7])], { type: 'image/png' }) };
+    throw new Error('模拟：未知地址');
+  };
+
+  await h.sendCommand({ type: 'WQXT_ZIP', dedupe: true });
+  const status = await h.waitUntilIdle();
+  assert.equal(status.course, '', '问渠学堂 必须被拒绝，不作为课程名');
+  assert.deepEqual(h.recorded.downloadFilenames, ['问渠课程-2026-10-10第5-6节.zip']);
+});
+
+test('运行时回归：元数据延迟加载 → 导出阶段刷新后可用', async () => {
+  const h = createHarness();
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  let calls = 0;
+  h.harness.pageMeta = () => {
+    calls += 1;
+    return calls >= 2 ? META : null; // 首次（收集阶段）不可用，导出阶段可用
+  };
+  h.harness.fetchBehavior = async (url) => {
+    if (url === ORIG1) return { ok: true, blob: async () => new MockBlob([pngBytes([3, 2, 1])], { type: 'image/png' }) };
+    throw new Error('模拟：未知地址');
+  };
+
+  await h.sendCommand({ type: 'WQXT_ZIP', dedupe: true });
+  const status = await h.waitUntilIdle();
+  assert.ok(calls >= 2, '收集与导出阶段应各自刷新元数据');
+  assert.deepEqual(
+    h.recorded.downloadFilenames,
+    ['岩浆岩岩石学(B)-2026-10-10第5-6节.zip'],
+    '导出阶段应刷新到延迟加载的元数据'
+  );
+});
+
+test('运行时回归：截图导出文件名（课程-会话-截图.zip）', async () => {
+  const h = createHarness({ capture: pngBytes([5, 5, 5]), timers: true });
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  h.harness.pageMeta = META;
+
+  await h.sendCommand({ type: 'WQXT_CAPTURE', dedupe: false });
+  const status = await h.waitUntilIdle();
+  assert.equal(status.busy, false);
+  assert.deepEqual(
+    h.recorded.downloadFilenames,
+    ['岩浆岩岩石学(B)-2026-10-10第5-6节-截图.zip'],
+    '截图导出应使用同一 builder 的 screenshot 形态'
+  );
+});
+
+test('运行时回归：收集期间导航 → 元数据同样不得泄漏到文件名', async () => {
+  const h = createHarness();
+  h.harness.vueSlides = () => {
+    h.harness.locationHref = URL_B; // 收集进行中导航
+    return SLIDES_TWO_ORIGINALS;    // 返回课程 A 数据与 A 的元数据
+  };
+  h.harness.pageMeta = META;
+  h.harness.fetchBehavior = async () => { throw new Error('模拟：不应走到图片读取'); };
+
+  await h.sendCommand({ type: 'WQXT_ZIP', dedupe: true });
+  const status = await h.waitUntilIdle();
+  assert.equal(status.busy, false);
+  assert.deepEqual(h.recorded.downloadFilenames, [], '导航后不得产出任何文件名的 ZIP');
+});
+
+/* ---------- META-1 缺陷修复：初次检测元数据竞态（有界重试自动补齐） ---------- */
+
+// 轮询 STATUS 直到会话标签出现（或超时），返回最后一次 STATUS
+async function waitForSession(h, expected, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  let status = null;
+  for (;;) {
+    status = await h.sendCommand({ type: 'WQXT_STATUS' });
+    if (status.ok && status.session === expected) return status;
+    if (Date.now() > deadline) return status;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
+test('元数据重试：初次检测时 Vue 未挂载 → 自动补齐，无需手动重新检测', async () => {
+  const h = createHarness({ timers: true });
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  let calls = 0;
+  h.harness.pageMeta = () => {
+    calls += 1;
+    return calls >= 6 ? META : null; // 前 5 次不可用（模拟 Vue 延迟挂载），第 6 次起可用
+  };
+  h.harness.fetchBehavior = async () => { throw new Error('模拟：不应读到图片'); };
+
+  const first = await h.sendCommand({ type: 'WQXT_STATUS' });
+  assert.equal(first.session, '', '初次状态应为空（Vue 未挂载）');
+  const status = await waitForSession(h, '2026-10-10第5-6节');
+  assert.equal(status.session, '2026-10-10第5-6节', '必须在无人工干预下自动补齐');
+  assert.equal(status.course, '岩浆岩岩石学(B)');
+  assert.equal(status.count, 2, '幻灯片收集结果不受影响');
+});
+
+test('元数据重试：幻灯片收集成功而元数据延迟 → 两者最终都就绪', async () => {
+  const h = createHarness({ timers: true });
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  let calls = 0;
+  h.harness.pageMeta = () => {
+    calls += 1;
+    return calls >= 5 ? META : null;
+  };
+  h.harness.fetchBehavior = async () => { throw new Error('模拟：不应读到图片'); };
+
+  const status = await waitForSession(h, '2026-10-10第5-6节');
+  assert.equal(status.count, 2, '幻灯片数量保持不变');
+  assert.equal(status.course, '岩浆岩岩石学(B)');
+  assert.ok(calls <= 10, `重试应有界（实际 ${calls} 次注入）`);
+});
+
+test('元数据重试：始终不可用 → 回退不挂起，重试有界终止', async () => {
+  const h = createHarness({ timers: true });
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  let calls = 0;
+  h.harness.pageMeta = () => { calls += 1; return null; };
+  h.harness.fetchBehavior = async (url) => {
+    if (url === ORIG1) return { ok: true, blob: async () => new MockBlob([pngBytes([8, 8, 8])], { type: 'image/png' }) };
+    throw new Error('模拟：未知地址');
+  };
+
+  await h.sendCommand({ type: 'WQXT_ZIP', dedupe: false });
+  const status = await h.waitUntilIdle(5000);
+  assert.equal(status.busy, false, '导出必须正常结束（不挂起）');
+  assert.deepEqual(h.recorded.downloadFilenames, ['问渠课程-PPT.zip'], '元数据缺失时使用确定性回退文件名');
+
+  // 有界终止：先等重试链自然结束（≤8 次 × ~50ms），再验证注入次数不再增长（无无限轮询）
+  await new Promise((r) => setTimeout(r, 800));
+  const before = calls;
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(calls, before, '重试必须有界终止（无无限轮询）');
+});
+
+test('元数据重试：重试期间 SPA 导航 → 旧/新课程元数据都不发布', async () => {
+  const h = createHarness({ timers: true });
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  let calls = 0;
+  h.harness.pageMeta = () => {
+    calls += 1;
+    if (calls === 2) h.harness.locationHref = URL_B; // 重试期间导航到课程 B
+    return calls >= 3 ? { courseName: '课程B', subTitle: 'B会话' } : null; // 导航后 B 的元数据可用
+  };
+  h.harness.fetchBehavior = async () => { throw new Error('模拟：不应读到图片'); };
+
+  await new Promise((r) => setTimeout(r, 400)); // 让检测与重试链充分执行
+  const status = await h.sendCommand({ type: 'WQXT_STATUS' });
+  assert.equal(status.busy, false);
+  assert.equal(status.course, '', '课程 A 的元数据不得发布到课程 B 页面');
+  assert.equal(status.session, '', '课程 B 的元数据也不得由中止的旧重试链发布');
+  const before = calls;
+  await new Promise((r) => setTimeout(r, 200));
+  assert.ok(calls - before <= 1, '导航后重试链必须终止');
+});
+
+test('元数据重试：弹窗先打开 → 后续 STATUS 显示补齐后的元数据', async () => {
+  const h = createHarness({ timers: true });
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  let calls = 0;
+  h.harness.pageMeta = () => {
+    calls += 1;
+    return calls >= 3 ? META : null;
+  };
+  h.harness.fetchBehavior = async () => { throw new Error('模拟：不应读到图片'); };
+
+  // 弹窗先打开：首次 STATUS 元数据为空
+  const first = await h.sendCommand({ type: 'WQXT_STATUS' });
+  assert.equal(first.session, '');
+  // 元数据补齐后，后续 STATUS 必须携带最新值
+  const status = await waitForSession(h, '2026-10-10第5-6节');
+  assert.equal(status.course, '岩浆岩岩石学(B)');
+  assert.equal(status.session, '2026-10-10第5-6节');
 });

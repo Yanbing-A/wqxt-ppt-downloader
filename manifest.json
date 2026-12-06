@@ -38,6 +38,7 @@
       ],
       "js": [
         "dedupe.js",
+        "export-name.js",
         "content.js"
       ],
       "run_at": "document_idle"

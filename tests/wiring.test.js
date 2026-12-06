@@ -139,15 +139,17 @@ test('快速重复点击防护：busy 在首个 await 之前同步占住', () =>
   }
 });
 
-test('不可变导出快照：复制页列表、快照课程名、只遍历快照', () => {
+test('不可变导出快照：复制页列表、快照课程元数据、只遍历快照', () => {
   const zipFn = content.slice(content.indexOf('async function downloadZip'), content.indexOf('async function captureAll'));
   assert.match(zipFn, /const exportUrl = location\.href;/);
-  assert.match(zipFn, /const course = courseName\(\);/);
+  assert.match(zipFn, /const meta = await refreshSessionMeta\(\);/);
+  assert.match(zipFn, /const course = meta\.course;/);
+  assert.match(zipFn, /const session = meta\.session;/);
   assert.match(zipFn, /const slides = state\.slides\.slice\(\);/);
   assert.match(zipFn, /for \(let index = 0; index < slides\.length; index \+= 1\) \{/);
   assert.match(zipFn, /const slide = slides\[index\];/);
-  assert.match(zipFn, /downloadBlob\(zip, `\$\{course\}-PPT\.zip`\)/);
-  assert.equal(/courseName\(\)-PPT/.test(zipFn), false, '输出文件名不得在导出结束时重新取课程名');
+  assert.match(zipFn, /buildExportFilename\(\{ course, session, kind: 'zip' \}\)/, 'ZIP 文件名必须经统一 builder 生成');
+  assert.equal(/courseName\(\)/.test(zipFn), false, '导出快照的课程元数据必须来自 resolveSessionMeta');
 });
 
 test('会话守卫：异步操作前后检测 URL，课程切换即中止导出', () => {
@@ -156,7 +158,7 @@ test('会话守卫：异步操作前后检测 URL，课程切换即中止导出'
   assert.ok((zipFn.match(/sessionChanged\(exportUrl\)/g) || []).length >= 3, 'downloadZip 应有多处会话守卫');
   assert.match(zipFn, /已中止/);
   assert.ok((capFn.match(/sessionChanged\(exportUrl\)/g) || []).length >= 4, 'captureAll 应有多处会话守卫');
-  assert.match(capFn, /downloadBlob\(makeZip\(files\), `\$\{course\}-PPT-截图\.zip`\)/);
+  assert.match(capFn, /buildExportFilename\(\{ course, session, kind: 'screenshot' \}\)/, '截图文件名必须经统一 builder 生成');
   // 仅当原课程仍处于活动状态才恢复原选中页
   assert.match(capFn, /activeIndex >= 0 && !sessionChanged\(exportUrl\)/);
   // 截图只点击快照中的元素，不重查 DOM
@@ -188,7 +190,9 @@ test('会话 URL 在首个 await 之前捕获，收集后立即校验', () => {
   assert.ok(capturePos > 0, '应捕获 exportUrl');
   assert.ok(firstAwaitPos > capturePos, 'exportUrl 必须在首个 await 之前捕获');
   assert.ok(validatePos > firstAwaitPos, '收集完成后必须立即校验会话');
-  assert.ok(validatePos < stripped.indexOf('const course = courseName();'), 'courseName 必须在校验之后调用');
+  const metaPos = stripped.indexOf('const meta = await refreshSessionMeta();');
+  const coursePos = stripped.indexOf('const course = meta.course;');
+  assert.ok(metaPos > validatePos && coursePos > metaPos, '课程元数据必须在会话校验之后捕获');
 });
 
 test('缩略图出处防护：仅成功取回且异于缩略图地址的原图参与去重', () => {
@@ -222,12 +226,43 @@ test('popup：立即禁用、提交失败恢复、轮询 busy、失联恢复', (
   assert.match(popupJs, /if \(result\.busy\) startPolling\(\);/);
 });
 
+/* ---------- META-1：会话元数据 UI 与安全渲染 ---------- */
+
+test('会话元数据接线：STATUS 携带 session，双端 UI 用 textContent 安全渲染', () => {
+  assert.match(content, /session: state\.session/, 'WQXT_STATUS 必须携带会话标签');
+  // 浮动面板 meta 行：课程左 / 会话右，textContent 渲染，缺失时隐藏
+  assert.match(content, /id="meta-course"/);
+  assert.match(content, /id="meta-session"/);
+  assert.match(content, /els\.metaCourse\.textContent = state\.course \|\| '';/);
+  assert.match(content, /els\.metaSession\.hidden = !state\.session;/);
+  // popup meta 行
+  assert.match(popupHtml, /id="course"/);
+  assert.match(popupHtml, /id="session"/);
+  assert.match(popupJs, /els\.session\.textContent = result\.session \|\| '';/);
+  assert.match(popupJs, /els\.session\.hidden = !result\.session;/);
+  // 元数据为不可信页面内容：必须用 textContent，不得 innerHTML 拼接
+  assert.equal(/innerHTML/.test(popupJs), false, 'popup 不得用 innerHTML 渲染元数据');
+  assert.ok(!/els\.metaCourse\.innerHTML/.test(content), '面板不得用 innerHTML 渲染元数据');
+  // 布局：同一行 flex，课程可伸缩省略，会话固定不缩
+  assert.match(popupCss, /\.meta-line \{[\s\S]*?display: flex;/);
+  assert.match(popupCss, /\.meta-course \{[\s\S]*?text-overflow: ellipsis;/);
+  assert.match(popupCss, /\.meta-session \{[\s\S]*?max-width: 45%;/);
+});
+
+test('元数据有界重试：自动补齐、防重复链、导航即停', () => {
+  assert.match(content, /async function ensureSessionMetaWithRetry\(\)/, '应有有界重试链');
+  assert.match(content, /if \(metaRetryActive\) return;/, '防重复链');
+  assert.match(content, /META_RETRY_MAX_ATTEMPTS = 8;/, '重试必须有界（8 次上限）');
+  assert.match(content, /if \(location\.href !== baselineUrl\) return;/, '导航后立即放弃（不得发布旧元数据）');
+  assert.match(content, /if \(!state\.course && !state\.session\) ensureSessionMetaWithRetry\(\);/, '初次检测元数据缺失时自动启动重试');
+});
+
 /* ---------- 无新增权限 / 无偏好存储 ---------- */
 
 test('不引入持久化偏好存储与新增权限', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
   assert.deepEqual(manifest.permissions, ['activeTab', 'scripting'], '权限应与上游一致');
-  assert.equal(manifest.content_scripts[0].js.join(','), 'dedupe.js,content.js');
+  assert.equal(manifest.content_scripts[0].js.join(','), 'dedupe.js,export-name.js,content.js');
   // localStorage / chrome.storage 不得出现在扩展代码中
   for (const [name, src] of [['content.js', content], ['popup.js', popupJs], ['dedupe.js', read('dedupe.js')]]) {
     assert.ok(!/chrome\.storage|localStorage|sessionStorage/.test(src), `${name} 不应持久化偏好`);

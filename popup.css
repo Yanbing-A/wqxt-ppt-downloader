@@ -127,14 +127,35 @@ body { padding: 16px 16px 12px; }
   transition: width 0.25s ease;
 }
 
-.course {
+/* 课程名（左）/会话标签（右，缺失时隐藏）同一行展示 */
+.meta-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
   margin: 8px 0 0;
   min-height: 16px;
-  color: var(--muted);
-  font-size: 10px;
+}
+
+.meta-course {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: 10px;
+  color: var(--muted);
+  cursor: default;
+}
+
+.meta-session {
+  flex: 0 0 auto;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9.5px;
+  color: #647c99;
+  cursor: default;
 }
 
 .actions {

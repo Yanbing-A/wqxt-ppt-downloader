@@ -9,6 +9,7 @@
     source: document.getElementById('source'),
     bar: document.getElementById('bar'),
     course: document.getElementById('course'),
+    session: document.getElementById('session'),
     zip: document.getElementById('zip'),
     dedupe: document.getElementById('dedupe'),
     capture: document.getElementById('capture'),
@@ -99,7 +100,12 @@
     els.count.textContent = `${result.count || 0} 页`;
     els.source.textContent = result.source || '—';
     els.source.title = result.source || '';
-    els.course.textContent = result.course ? `课程：${result.course}` : '';
+    els.course.textContent = result.course || '';
+    els.course.title = result.course || '';
+    // 会话标签：缺失时隐藏（textContent 安全渲染，不拼 HTML）
+    els.session.textContent = result.session || '';
+    els.session.title = result.session || '';
+    els.session.hidden = !result.session;
     if (result.version) els.version.textContent = `v${result.version}`;
   }
 
