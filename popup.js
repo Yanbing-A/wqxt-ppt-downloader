@@ -12,6 +12,7 @@
     session: document.getElementById('session'),
     zip: document.getElementById('zip'),
     dedupe: document.getElementById('dedupe'),
+    pdf: document.getElementById('pdf'),
     capture: document.getElementById('capture'),
     refresh: document.getElementById('refresh'),
     version: document.getElementById('version')
@@ -54,7 +55,7 @@
 
   function setBusy(value) {
     busy = value;
-    for (const button of [els.zip, els.capture, els.refresh]) {
+    for (const button of [els.zip, els.pdf, els.capture, els.refresh]) {
       button.disabled = value;
     }
     els.dedupe.disabled = value; // 导出期间冻结并禁用选项
@@ -131,6 +132,8 @@
 
   els.zip.addEventListener('click', () =>
     command({ type: 'WQXT_ZIP', dedupe: els.dedupe.checked }, '正在启动打包…'));
+  els.pdf.addEventListener('click', () =>
+    command({ type: 'WQXT_PDF', dedupe: els.dedupe.checked }, '正在启动 PDF 导出…'));
   els.capture.addEventListener('click', () =>
     command({ type: 'WQXT_CAPTURE', dedupe: els.dedupe.checked }, '正在启动截图…'));
   els.refresh.addEventListener('click', () => command({ type: 'WQXT_REFRESH' }, '正在重新检测…'));

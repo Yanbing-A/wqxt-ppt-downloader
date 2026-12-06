@@ -39,6 +39,9 @@
       "js": [
         "dedupe.js",
         "export-name.js",
+        "vendor/pdf-lib.min.js",
+        "pdf-image.js",
+        "pdf-doc.js",
         "content.js"
       ],
       "run_at": "document_idle"

@@ -3,6 +3,7 @@
  * buildExportFilename({ course, session, kind })：
  *   kind 'zip'        → 完整元数据：`课程-会话.zip`；缺会话：`课程-PPT.zip`；全缺：`问渠课程-PPT.zip`
  *   kind 'screenshot' → 完整元数据：`课程-会话-截图.zip`；缺会话：`课程-PPT-截图.zip`；全缺同上
+ *   kind 'pdf'        → 完整元数据：`课程-会话.pdf`；缺会话：`课程-PPT.pdf`；全缺：`问渠课程-PPT.pdf`
  * 规则：保留中文与合法标点；清洗 Windows 非法字符/保留名/尾部点空格；
  *       超长时优先截断课程段（保留完整会话段），按 Unicode 码点截断不破坏字符；
  *       元数据缺失时使用确定性回退，不猜测日期或节次。
@@ -54,10 +55,14 @@
     return kind === 'screenshot' ? '-PPT-截图' : '-PPT';
   }
 
+  // kind → 扩展名（未知 kind 一律按 zip 处理，保持向后兼容）
+  const EXT_FOR = { zip: '.zip', screenshot: '.zip', pdf: '.pdf' };
+
   function buildExportFilename({ course, session, kind = 'zip' } = {}) {
+    const normalizedKind = kind === 'screenshot' || kind === 'pdf' ? kind : 'zip';
     const sessionPart = sanitizePart(session, MAX_FILENAME_LENGTH);
-    const tail = tailFor(kind === 'screenshot' ? 'screenshot' : 'zip', sessionPart);
-    const ext = '.zip';
+    const tail = tailFor(normalizedKind, sessionPart);
+    const ext = EXT_FOR[normalizedKind];
 
     let coursePart = sanitizePart(course, MAX_COURSE_LENGTH) || FALLBACK_COURSE;
     if (isReservedName(coursePart)) coursePart = `_${coursePart}`;

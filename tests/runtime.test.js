@@ -19,7 +19,11 @@ const { buildPng, solidRgba } = require('./helpers/png.js');
 const root = path.join(__dirname, '..');
 const dedupeSrc = fs.readFileSync(path.join(root, 'dedupe.js'), 'utf8');
 const exportNameSrc = fs.readFileSync(path.join(root, 'export-name.js'), 'utf8');
+const pdfImageSrc = fs.readFileSync(path.join(root, 'pdf-image.js'), 'utf8');
+const pdfDocSrc = fs.readFileSync(path.join(root, 'pdf-doc.js'), 'utf8');
 const contentSrc = fs.readFileSync(path.join(root, 'content.js'), 'utf8');
+// 宿主侧真实 pdf-image：PDFLib stub 借用其真实 JPEG/PNG 扫描器校验嵌入请求
+const hostImageApi = require('../pdf-image.js');
 
 const URL_A = 'https://classroom.wqxt.cdut.edu.cn/livingroom?course_id=A&sub_id=1';
 const URL_B = 'https://classroom.wqxt.cdut.edu.cn/livingroom?course_id=B&sub_id=1';
@@ -80,14 +84,44 @@ function makeElement(recorded, tag) {
 }
 
 function createHarness({ initialUrl = URL_A, capture = null, timers = false } = {}) {
-  const recorded = { downloadFilenames: [], fetchCalls: [], objectUrls: [] };
+  const recorded = { downloadFilenames: [], fetchCalls: [], objectUrls: [], pdfPages: [] };
   const harness = {
     vueSlides: null,
     fetchBehavior: null,
     pageMeta: null,         // Vue 元数据桩：null（不可用）/ 对象 / () => 对象
     catalogueSession: null, // 目录当前项会话标签桩（.catalogue_name）
     title: '',              // document.title 桩
-    locationHref: initialUrl
+    locationHref: initialUrl,
+    pdfSaveShouldFail: false // PDFLib stub 保存失败开关（测试注入）
+  };
+
+  // PDFLib stub：嵌入请求经宿主侧真实扫描器校验（损坏字节抛错），页面尺寸与顺序逐页记录
+  const PDFLibStub = {
+    PDFDocument: {
+      create: async () => {
+        const pages = [];
+        return {
+          async embedJpg(bytes) {
+            const info = hostImageApi.scanJpeg(bytes);
+            return { width: info.width, height: info.height };
+          },
+          async embedPng(bytes) {
+            const info = hostImageApi.scanPng(bytes);
+            return { width: info.width, height: info.height };
+          },
+          addPage(dims) {
+            const page = { width: dims[0], height: dims[1], drawImage() {} };
+            pages.push(page);
+            recorded.pdfPages.push({ width: dims[0], height: dims[1] });
+            return page;
+          },
+          async save() {
+            if (harness.pdfSaveShouldFail) throw new Error('模拟：PDF 保存失败');
+            return new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]); // "%PDF-"
+          }
+        };
+      }
+    }
   };
   const HTMLCanvasElementStub = class HTMLCanvasElement {};
 
@@ -198,6 +232,9 @@ function createHarness({ initialUrl = URL_A, capture = null, timers = false } = 
   vm.createContext(sandbox);
   vm.runInContext(dedupeSrc, sandbox, { filename: 'dedupe.js' });
   vm.runInContext(exportNameSrc, sandbox, { filename: 'export-name.js' });
+  sandbox.PDFLib = PDFLibStub; // pdf-doc 默认取全局 PDFLib → 注入记录型 stub
+  vm.runInContext(pdfImageSrc, sandbox, { filename: 'pdf-image.js' });
+  vm.runInContext(pdfDocSrc, sandbox, { filename: 'pdf-doc.js' });
   vm.runInContext(contentSrc, sandbox, { filename: 'content.js' });
 
   const sendCommand = (message) => new Promise((resolve) => {
@@ -229,6 +266,14 @@ function zipEntryNames(recorded) {
     }
   }
   return names;
+}
+
+// 取最后一个下载 Blob 的 PDF 字节（downloadBlob 以 Blob([pdfBytes]) 交付）
+function lastPdfBlob(recorded) {
+  const blob = recorded.objectUrls[recorded.objectUrls.length - 1];
+  assert.ok(blob, '应已生成 PDF Blob');
+  assert.equal(blob.type, 'application/pdf', 'PDF 下载应为 application/pdf');
+  return blob.parts[0];
 }
 
 /* ---------- 缺陷 1：会话必须在收集前捕获 ---------- */
@@ -590,4 +635,187 @@ test('元数据重试：弹窗先打开 → 后续 STATUS 显示补齐后的元�
   const status = await waitForSession(h, '2026-10-10第5-6节');
   assert.equal(status.course, '岩浆岩岩石学(B)');
   assert.equal(status.session, '2026-10-10第5-6节');
+});
+
+/* ---------- PDF 导出（PDF-2）：与 downloadZip 同生命周期 ---------- */
+
+// 双页原图夹具的默认取图行为：两页各返回可区分的 PNG
+function pdfFetchBehavior(h, { bytes1 = pngBytes([10, 20, 30]), bytes2 = pngBytes([40, 50, 60]) } = {}) {
+  h.harness.fetchBehavior = async (url) => {
+    if (url === ORIG1) return { ok: true, blob: async () => new MockBlob([bytes1], { type: 'image/png' }) };
+    if (url === ORIG2) return { ok: true, blob: async () => new MockBlob([bytes2], { type: 'image/png' }) };
+    throw new Error('模拟：未知地址');
+  };
+}
+
+test('PDF 运行时：正常生成与下载（页数/顺序/PDF 文件头/busy 恢复）', async () => {
+  const h = createHarness();
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  h.harness.pageMeta = META;
+  pdfFetchBehavior(h);
+
+  const response = await h.sendCommand({ type: 'WQXT_PDF', dedupe: false });
+  assert.equal(response.ok, true, 'WQXT_PDF 命令应被受理');
+  const status = await h.waitUntilIdle();
+  assert.equal(status.busy, false, 'busy 状态必须恢复');
+  assert.deepEqual(h.recorded.downloadFilenames, ['岩浆岩岩石学(B)-2026-10-10第5-6节.pdf'], 'PDF 文件名须与元数据一致');
+  const pdf = lastPdfBlob(h.recorded);
+  assert.equal(String.fromCharCode(pdf[0], pdf[1], pdf[2], pdf[3], pdf[4]), '%PDF-', '产物应为 PDF 字节');
+  // 夹具为 8×8 方形图（1:1）→ 每页 540×540；两页按添加顺序生成
+  assert.deepEqual(h.recorded.pdfPages, [
+    { width: 540, height: 540 },
+    { width: 540, height: 540 }
+  ], '两页应按添加顺序生成');
+});
+
+test('PDF 运行时：无元数据 → 确定性回退文件名', async () => {
+  const h = createHarness();
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  pdfFetchBehavior(h);
+  await h.sendCommand({ type: 'WQXT_PDF', dedupe: false });
+  const status = await h.waitUntilIdle();
+  assert.equal(status.busy, false);
+  assert.deepEqual(h.recorded.downloadFilenames, ['问渠课程-PPT.pdf']);
+});
+
+test('PDF 运行时：去重开启 → 相同原图仅保留首次出现；关闭 → 全部保留', async () => {
+  const sameBytes = pngBytes([9, 99, 199]);
+  const on = createHarness();
+  on.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  on.harness.fetchBehavior = async (url) => {
+    if (url === ORIG1 || url === ORIG2) return { ok: true, blob: async () => new MockBlob([sameBytes], { type: 'image/png' }) };
+    throw new Error('模拟：未知地址');
+  };
+  await on.sendCommand({ type: 'WQXT_PDF', dedupe: true });
+  await on.waitUntilIdle();
+  assert.deepEqual(on.recorded.pdfPages, [{ width: 540, height: 540 }], '开启去重 → 1 页');
+
+  const off = createHarness();
+  off.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  off.harness.fetchBehavior = async (url) => {
+    if (url === ORIG1 || url === ORIG2) return { ok: true, blob: async () => new MockBlob([sameBytes], { type: 'image/png' }) };
+    throw new Error('模拟：未知地址');
+  };
+  await off.sendCommand({ type: 'WQXT_PDF', dedupe: false });
+  await off.waitUntilIdle();
+  assert.deepEqual(off.recorded.pdfPages.length, 2, '关闭去重 → 2 页');
+});
+
+test('PDF 运行时：缩略图兜底不参与去重（相同缩略图字节两页都保留）', async () => {
+  const h = createHarness();
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  const bytes = pngBytes([200, 60, 20]);
+  h.harness.fetchBehavior = async (url) => {
+    if (url === ORIG1 || url === ORIG2) throw new Error('模拟：原图读取失败');
+    if (url === THUMB1 || url === THUMB2) return { ok: true, blob: async () => new MockBlob([bytes], { type: 'image/png' }) };
+    throw new Error('模拟：未知地址');
+  };
+  await h.sendCommand({ type: 'WQXT_PDF', dedupe: true });
+  const status = await h.waitUntilIdle();
+  assert.equal(status.busy, false);
+  assert.deepEqual(h.recorded.pdfPages.length, 2, '缩略图兜底页必须保守保留');
+});
+
+test('PDF 运行时：部分页面失败 → 保留成功页并生成 PDF', async () => {
+  const h = createHarness();
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  h.harness.fetchBehavior = async (url) => {
+    if (url === ORIG1) return { ok: true, blob: async () => new MockBlob([pngBytes([7, 8, 9])], { type: 'image/png' }) };
+    if (url === ORIG2) return { ok: true, blob: async () => new MockBlob([new Uint8Array([1, 2, 3, 4, 5])], { type: 'image/png' }) }; // 垃圾字节
+    throw new Error('模拟：未知地址');
+  };
+  await h.sendCommand({ type: 'WQXT_PDF', dedupe: false });
+  const status = await h.waitUntilIdle();
+  assert.equal(status.busy, false, 'busy 必须恢复');
+  assert.deepEqual(h.recorded.pdfPages, [{ width: 540, height: 540 }], '仅成功页进入 PDF');
+  assert.equal(h.recorded.downloadFilenames.length, 1, '部分失败仍应产出 PDF');
+  const pdf = lastPdfBlob(h.recorded);
+  assert.equal(String.fromCharCode(pdf[0], pdf[1], pdf[2], pdf[3]), '%PDF');
+});
+
+test('PDF 运行时：全部页面失败 → 不生成文件，busy 恢复', async () => {
+  const h = createHarness();
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  h.harness.fetchBehavior = async () => ({ ok: true, blob: async () => new MockBlob([new Uint8Array([1, 2, 3])], { type: 'image/png' }) });
+  await h.sendCommand({ type: 'WQXT_PDF', dedupe: false });
+  const status = await h.waitUntilIdle();
+  assert.equal(status.busy, false);
+  assert.deepEqual(h.recorded.downloadFilenames, [], '全部失败不得产出 PDF');
+  assert.deepEqual(h.recorded.pdfPages, [], '不得有任何页面');
+});
+
+test('PDF 运行时：收集期间导航 → 立即中止、不产出 PDF', async () => {
+  const h = createHarness();
+  h.harness.vueSlides = () => {
+    h.harness.locationHref = URL_B;
+    return SLIDES_TWO_ORIGINALS;
+  };
+  h.harness.fetchBehavior = async () => {
+    throw new Error('模拟：不应走到图片读取');
+  };
+  await h.sendCommand({ type: 'WQXT_PDF', dedupe: false });
+  const status = await h.waitUntilIdle();
+  assert.equal(status.busy, false);
+  assert.deepEqual(h.recorded.downloadFilenames, [], '导航中止后不得产出 PDF');
+  assert.deepEqual(h.recorded.pdfPages, []);
+  assert.equal(h.recorded.fetchCalls.some((u) => u.includes('orig')), false, '中止后不得继续读取图片');
+});
+
+test('PDF 运行时：快速重复发起 → 第二次被明确拒绝', async () => {
+  const h = createHarness({ timers: true });
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  // 用带闸门的取图放慢导出，保证 busy 窗口可观察
+  let gate;
+  const opened = new Promise((resolve) => {
+    gate = resolve;
+  });
+  h.harness.fetchBehavior = async (url) => {
+    await opened;
+    return { ok: true, blob: async () => new MockBlob([pngBytes([3, 3, 3])], { type: 'image/png' }) };
+  };
+  const first = h.sendCommand({ type: 'WQXT_PDF', dedupe: false });
+  await new Promise((r) => setTimeout(r, 30));
+  const second = await h.sendCommand({ type: 'WQXT_PDF', dedupe: false });
+  assert.equal(second.ok, false, 'busy 期间第二次发起必须被拒绝');
+  assert.match(second.error, /已有导出在进行中/);
+  gate();
+  assert.equal((await first).ok, true);
+  await h.waitUntilIdle();
+});
+
+test('PDF 运行时：保存失败 → 错误日志路径、不产出文件、busy 恢复', async () => {
+  const h = createHarness();
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  h.harness.pdfSaveShouldFail = true;
+  pdfFetchBehavior(h);
+  await h.sendCommand({ type: 'WQXT_PDF', dedupe: false });
+  const status = await h.waitUntilIdle();
+  assert.equal(status.busy, false, '保存失败后 busy 必须恢复');
+  assert.deepEqual(h.recorded.downloadFilenames, [], '保存失败不得产出下载');
+});
+
+test('PDF 运行时：导出快照不受中途更新影响，busy 期间 REFRESH 被拒绝', async () => {
+  const h = createHarness({ timers: true });
+  h.harness.vueSlides = SLIDES_TWO_ORIGINALS;
+  let opened;
+  const gate = new Promise((resolve) => {
+    opened = resolve;
+  });
+  h.harness.fetchBehavior = async () => {
+    await gate;
+    return { ok: true, blob: async () => new MockBlob([pngBytes([5, 5, 5])], { type: 'image/png' }) };
+  };
+
+  const started = h.sendCommand({ type: 'WQXT_PDF', dedupe: false });
+  await new Promise((r) => setTimeout(r, 30));
+  // 导出进行中：REFRESH 必须被拒绝；模拟 SPA 更新页列表（不改变 URL，也不得影响本次快照）
+  const refresh = await h.sendCommand({ type: 'WQXT_REFRESH' });
+  assert.equal(refresh.ok, false, 'busy 期间 REFRESH 必须被拒绝');
+  h.harness.vueSlides = [{ pptimgurl: 'https://cdn.example.com/late-1.png', created_sec: 0 }]; // 中途篡改上游数据
+  opened();
+  const status = await h.waitUntilIdle();
+  assert.equal(status.busy, false);
+  assert.equal((await started).ok, true);
+  assert.equal(h.recorded.pdfPages.length, 2, '导出必须使用入口时的不可变快照');
+  assert.equal(status.count, 2, '中途篡改不得影响已完成的快照导出');
 });

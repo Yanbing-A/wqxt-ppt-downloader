@@ -79,9 +79,40 @@ test('同课程不同会话 → 不同文件名', () => {
   assert.equal(b, `${COURSE}-2026-10-17第5-6节.zip`);
 });
 
-test('kind 未识别时按 zip 处理（面向 PR3 扩展保持安全）', () => {
+test('kind pdf → .pdf 扩展名，与 zip 同构的三级回退', () => {
   assert.equal(
     buildExportFilename({ course: COURSE, session: SESSION, kind: 'pdf' }),
+    `${COURSE}-${SESSION}.pdf`
+  );
+  assert.equal(buildExportFilename({ course: COURSE, session: '', kind: 'pdf' }), `${COURSE}-PPT.pdf`);
+  assert.equal(buildExportFilename({ course: COURSE, session: '   ', kind: 'pdf' }), `${COURSE}-PPT.pdf`, '空白会话视同缺失');
+  assert.equal(buildExportFilename({ kind: 'pdf' }), '问渠课程-PPT.pdf');
+});
+
+test('超长课程名截断规则同样适用于 pdf', () => {
+  const longCourse = '岩'.repeat(140);
+  const name = buildExportFilename({ course: longCourse, session: SESSION, kind: 'pdf' });
+  assert.ok(Array.from(name).length <= 120, `总长应 ≤120 码点（实际 ${Array.from(name).length}）`);
+  assert.ok(name.endsWith(`${SESSION}.pdf`), '会话段必须完整保留');
+});
+
+test('kind 未识别时仍按 zip 处理（向后兼容）', () => {
+  assert.equal(
+    buildExportFilename({ course: COURSE, session: SESSION, kind: 'docx' }),
     `${COURSE}-${SESSION}.zip`
   );
+  assert.equal(buildExportFilename({ course: COURSE, session: SESSION }), `${COURSE}-${SESSION}.zip`);
+});
+
+test('zip 与 screenshot 既有命名不受 pdf 扩展影响', () => {
+  assert.equal(
+    buildExportFilename({ course: COURSE, session: SESSION, kind: 'zip' }),
+    `${COURSE}-${SESSION}.zip`
+  );
+  assert.equal(
+    buildExportFilename({ course: COURSE, session: SESSION, kind: 'screenshot' }),
+    `${COURSE}-${SESSION}-截图.zip`
+  );
+  assert.equal(buildExportFilename({ course: COURSE, kind: 'screenshot' }), `${COURSE}-PPT-截图.zip`);
+  assert.equal(buildExportFilename({ kind: 'zip' }), '问渠课程-PPT.zip');
 });

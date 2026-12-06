@@ -25,12 +25,13 @@ const TOOLTIP = '仅去除内容完全相同的幻灯片，保留首次出现的
 
 /* ---------- 面板（content.js 内置 UI） ---------- */
 
-test('面板：勾选框位于 ZIP 按钮下方，默认未勾选，带说明 tooltip', () => {
+test('面板：勾选框位于 ZIP 按钮下方，默认未勾选，带说明 tooltip；PDF 按钮位于勾选框与截图之间', () => {
   const zipPos = content.indexOf('<button class="primary" id="zip">');
   const inputPos = content.indexOf('<input type="checkbox" id="dedupe"');
+  const pdfPos = content.indexOf('<button id="pdf"');
   const capturePos = content.indexOf('<button id="capture"');
-  assert.ok(zipPos >= 0 && inputPos >= 0 && capturePos >= 0, '三个元素都应存在');
-  assert.ok(zipPos < inputPos && inputPos < capturePos, '勾选框应紧随 ZIP 按钮、截图按钮之前');
+  assert.ok(zipPos >= 0 && inputPos >= 0 && pdfPos >= 0 && capturePos >= 0, '四个元素都应存在');
+  assert.ok(zipPos < inputPos && inputPos < pdfPos && pdfPos < capturePos, '顺序应为 ZIP → 勾选框 → PDF → 截图');
   assert.ok(content.includes(LABEL), '应使用约定文案');
   assert.ok(!/id="dedupe"[^>]*checked/.test(content), '默认不得勾选');
   assert.ok(content.includes(TOOLTIP), '应包含 tooltip 文案');
@@ -38,12 +39,15 @@ test('面板：勾选框位于 ZIP 按钮下方，默认未勾选，带说明 to
 
 test('面板：点击按钮时读取勾选状态；setBusy 同步禁用勾选框', () => {
   assert.match(content, /els\.zip\.addEventListener\('click', \(\) => downloadZip\(els\.dedupe\.checked\)\)/);
+  assert.match(content, /els\.pdf\.addEventListener\('click', \(\) => downloadPdf\(els\.dedupe\.checked\)\)/);
   assert.match(content, /els\.capture\.addEventListener\('click', \(\) => captureAll\(els\.dedupe\.checked\)\)/);
   assert.match(content, /els\.dedupe\.disabled = busy;/);
+  assert.match(content, /for \(const button of \[els\.zip, els\.pdf, els\.capture, els\.refresh\]\)/, 'setBusy 应同时禁用 PDF 按钮');
 });
 
 test('content script：弹窗命令显式携带选项', () => {
   assert.match(content, /case 'WQXT_ZIP':[\s\S]{0,300}?downloadZip\(Boolean\(message\.dedupe\)\)/);
+  assert.match(content, /case 'WQXT_PDF':[\s\S]{0,300}?downloadPdf\(Boolean\(message\.dedupe\)\)/);
   assert.match(content, /case 'WQXT_CAPTURE':[\s\S]{0,300}?captureAll\(Boolean\(message\.dedupe\)\)/);
 });
 
@@ -121,8 +125,16 @@ test('主界面（面板 + 弹窗）不得出现技术词汇', () => {
 
 test('popup：发送命令时显式携带勾选状态，busy 时禁用勾选框', () => {
   assert.match(popupJs, /type: 'WQXT_ZIP', dedupe: els\.dedupe\.checked/);
+  assert.match(popupJs, /type: 'WQXT_PDF', dedupe: els\.dedupe\.checked/);
   assert.match(popupJs, /type: 'WQXT_CAPTURE', dedupe: els\.dedupe\.checked/);
   assert.match(popupJs, /els\.dedupe\.disabled = value;/);
+  assert.match(popupJs, /for \(const button of \[els\.zip, els\.pdf, els\.capture, els\.refresh\]\)/, 'popup setBusy 应同时禁用 PDF 按钮');
+  assert.ok(popupHtml.includes('<button class="ghost" id="pdf">下载 PDF</button>'), 'popup 应有 PDF 按钮');
+  const zipPos = popupHtml.indexOf('id="zip"');
+  const inputPos = popupHtml.indexOf('id="dedupe"');
+  const pdfPos = popupHtml.indexOf('id="pdf"');
+  const capturePos = popupHtml.indexOf('id="capture"');
+  assert.ok(zipPos < inputPos && inputPos < pdfPos && pdfPos < capturePos, 'popup 顺序应为 ZIP → 勾选框 → PDF → 截图');
 });
 
 /* ---------- P0：导出生命周期与 SPA 导航隔离 ---------- */
@@ -207,8 +219,11 @@ test('缩略图出处防护：仅成功取回且异于缩略图地址的原图�
 
 test('已有导出进行中：命令返回显式错误而非假成功', () => {
   assert.match(content, /case 'WQXT_ZIP':[\s\S]{0,200}?state\.busy\) \{[\s\S]{0,120}?ok: false, error: '已有导出在进行中/);
+  assert.match(content, /case 'WQXT_PDF':[\s\S]{0,160}?state\.busy\) \{[\s\S]{0,120}?ok: false, error: '已有导出在进行中/);
   assert.match(content, /case 'WQXT_CAPTURE':[\s\S]{0,160}?state\.busy\) \{[\s\S]{0,120}?ok: false, error: '已有导出在进行中/);
   assert.match(content, /case 'WQXT_REFRESH':[\s\S]{0,160}?state\.busy\) \{[\s\S]{0,120}?ok: false, error: '已有导出在进行中/);
+  // 消息监听白名单包含 WQXT_PDF
+  assert.match(content, /message\.type === 'WQXT_ZIP' \|\| message\.type === 'WQXT_PDF' \|/);
 });
 
 test('popup：立即禁用、提交失败恢复、轮询 busy、失联恢复', () => {
@@ -262,9 +277,57 @@ test('元数据有界重试：自动补齐、防重复链、导航即停', () =>
 test('不引入持久化偏好存储与新增权限', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
   assert.deepEqual(manifest.permissions, ['activeTab', 'scripting'], '权限应与上游一致');
-  assert.equal(manifest.content_scripts[0].js.join(','), 'dedupe.js,export-name.js,content.js');
+  assert.equal(
+    manifest.content_scripts[0].js.join(','),
+    'dedupe.js,export-name.js,vendor/pdf-lib.min.js,pdf-image.js,pdf-doc.js,content.js',
+    '内容脚本注入顺序：去重 → 文件名 → pdf-lib → 图片转换 → PDF 装配 → 主逻辑'
+  );
   // localStorage / chrome.storage 不得出现在扩展代码中
-  for (const [name, src] of [['content.js', content], ['popup.js', popupJs], ['dedupe.js', read('dedupe.js')]]) {
+  for (const [name, src] of [['content.js', content], ['popup.js', popupJs], ['dedupe.js', read('dedupe.js')], ['pdf-image.js', read('pdf-image.js')], ['pdf-doc.js', read('pdf-doc.js')]]) {
     assert.ok(!/chrome\.storage|localStorage|sessionStorage/.test(src), `${name} 不应持久化偏好`);
   }
+});
+
+/* ---------- P2：PDF 导出接入契约 ---------- */
+
+test('downloadPdf 生命周期与 downloadZip 同构：busy 先于 await、快照、守卫、统一文件名', () => {
+  const pdfFn = content.slice(content.indexOf('async function downloadPdf'), content.indexOf('/* ---------- 浮动面板'));
+  // busy 在首个 await 之前同步占住
+  const stripped = pdfFn.replace(/^\s*\/\/.*$/gm, '');
+  const busyPos = stripped.indexOf('state.busy = true;');
+  const firstAwaitPos = stripped.indexOf('await ');
+  assert.ok(busyPos > 0, 'downloadPdf 应设置 busy');
+  assert.ok(firstAwaitPos > busyPos, 'downloadPdf 必须在首个 await 之前同步占住 busy');
+  assert.match(stripped, /if \(state\.busy\) return;/, '应拒绝并发进入');
+  assert.match(stripped, /state\.mode = 'pdf';/, 'mode 应为 pdf');
+  // 会话守卫（收集后/元数据后/逐页循环/生成前）
+  assert.ok((pdfFn.match(/sessionChanged\(exportUrl\)/g) || []).length >= 5, 'downloadPdf 应有多处会话守卫');
+  assert.match(pdfFn, /const slides = state\.slides\.slice\(\);/, '必须使用不可变页列表快照');
+  assert.match(pdfFn, /buildExportFilename\(\{ course, session, kind: 'pdf' \}\)/, 'PDF 文件名必须经统一 builder 生成');
+  assert.match(pdfFn, /避免生成混合课程的 PDF/, '中止文案应与 ZIP 对齐');
+  // try/finally 恢复 busy + 补检
+  assert.match(pdfFn, /\} finally \{[\s\S]{0,120}?state\.busy = false;[\s\S]{0,120}?setBusy\(false\);[\s\S]{0,160}?maybeRecollectAfterExport\(\);/, 'finally 必须恢复 busy 并补检');
+});
+
+test('downloadPdf：去重接入与 ZIP 同语义（原始字节、勾选启用、出处防护）', () => {
+  const pdfFn = content.slice(content.indexOf('async function downloadPdf'), content.indexOf('/* ---------- 浮动面板'));
+  assert.match(pdfFn, /const dedupeApi = dedupeEnabled \? globalThis\.WQXTDedupe : null;/, '仅在启用时引用去重模块');
+  assert.match(pdfFn, /const deduper = dedupeApi \? dedupeApi\.createSlideDeduper\(\) : null;/, '每次导出创建独立去重器');
+  assert.match(pdfFn, /const verifiedOriginal = deduper && fromFull && slide\.thumb !== slide\.full;/, '缩略图出处防护必须一致');
+  assert.match(pdfFn, /deduper\.consider\(\{ bytes: buffer, mime: blob\.type \}\)/, '去重判定必须使用原始字节（非转换后字节）');
+  // 失败页与重复页严格区分
+  assert.match(pdfFn, /failedPages\.push\(index \+ 1\);/, '失败应记录原始页序号');
+  assert.match(pdfFn, /duplicated \+= 1;/, '重复单独计数');
+});
+
+test('downloadPdf：转换失败与嵌入失败均计失败页，不产生空白页', () => {
+  const pdfFn = content.slice(content.indexOf('async function downloadPdf'), content.indexOf('/* ---------- 浮动面板'));
+  // prepare 失败 → 失败页
+  assert.match(pdfFn, /prepared = await imageApi\.prepare\(\{ bytes: buffer, mime: blob\.type \}\);[\s\S]{0,80}\} catch \{[\s\S]{0,120}failedPages\.push\(index \+ 1\);/);
+  // 直嵌失败 → 兜底转换；兜底仍失败 → 失败页
+  assert.match(pdfFn, /if \(!prepared\.direct\) \{[\s\S]{0,120}failedPages\.push\(index \+ 1\);/, '转换字节再失败不得产生空白页');
+  assert.match(pdfFn, /prepared\.convertToPng\(\)/, '应有直嵌失败的运行时兜底');
+  // 空文档与模块缺失防护
+  assert.match(pdfFn, /PDF 模块未加载/);
+  assert.match(pdfFn, /builder\.pageCount/, '生成前必须检查页数（禁止空 PDF）');
 });

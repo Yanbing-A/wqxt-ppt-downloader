@@ -13,6 +13,8 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 const { buildPng, buildApng, solidRgba, withRect, textChunk } = require('../helpers/png.js');
+const { buildGif } = require('../helpers/gif.js');
+const { buildBmp } = require('../helpers/bmp.js');
 
 const ROOT = path.join(__dirname, '..', '..');
 
@@ -33,7 +35,14 @@ const FIXTURES = {
     frames: [PX, withRect(PX, 8, 0, 0, 4, 4, [0, 0, 0, 255])],
     preChunks: [textChunk('pad'.repeat(400))] // 顺带覆盖 acTL 位于 1024 字节之外的场景
   }),
-  '/fixtures/malformed.png': () => Buffer.from('definitely not an image at all')
+  '/fixtures/malformed.png': () => Buffer.from('definitely not an image at all'),
+  '/fixtures/static.gif': () => buildGif({ width: 96, height: 96 }),
+  '/fixtures/static.bmp': () => buildBmp({ width: 80, height: 60 })
+};
+
+const FIXTURE_MIME = {
+  '/fixtures/static.gif': 'image/gif',
+  '/fixtures/static.bmp': 'image/bmp'
 };
 
 const STATIC_MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
@@ -41,7 +50,7 @@ const STATIC_MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascri
 const server = http.createServer((req, res) => {
   const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
   if (FIXTURES[urlPath]) {
-    res.writeHead(200, { 'Content-Type': 'image/png' });
+    res.writeHead(200, { 'Content-Type': FIXTURE_MIME[urlPath] || 'image/png' });
     res.end(FIXTURES[urlPath]());
     return;
   }

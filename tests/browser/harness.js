@@ -163,6 +163,150 @@
     ok(v.keep === true, '会话: 独立去重器不共享状态');
   }
 
+  /* ---- 11+. PDF 导出（PDF-2）：真实 pdf-lib + 真实解码/画布转换 ---- */
+
+  ok(Boolean(window.PDFLib?.PDFDocument), 'PDF: vendored pdf-lib 已加载');
+  ok(Boolean(window.WQXTImageToPdf && window.WQXTPdfDoc), 'PDF: pdf-image / pdf-doc 模块已加载');
+
+  const ImageToPdf = window.WQXTImageToPdf;
+  const PdfDoc = window.WQXTPdfDoc;
+  const PDFLibRef = window.PDFLib;
+
+  // canvas 真实编码夹具
+  const canvasBytes = async (w, h, type, quality) => {
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const ctx = c.getContext('2d');
+    const grad = ctx.createLinearGradient(0, 0, w, h);
+    grad.addColorStop(0, '#ff8800'); grad.addColorStop(1, '#0044ff');
+    ctx.fillStyle = grad; ctx.fillRect(0, 0, w, h);
+    const blob = await new Promise((r) => c.toBlob(r, type, quality));
+    return blob ? new Uint8Array(await blob.arrayBuffer()) : null;
+  };
+
+  const builder = await PdfDoc.createPdfBuilder(); // 默认走全局 PDFLib
+  const expectedPages = [];   // [页面pt宽, 页面pt高, 像素宽, 像素高, 说明]
+
+  // JPEG 16:9 / PNG 4:3 直嵌（canvas 真实编码字节）
+  const jpeg169 = await canvasBytes(192, 108, 'image/jpeg', 0.9);
+  const png43 = await canvasBytes(80, 60, 'image/png');
+  ok(Boolean(jpeg169 && png43), 'PDF: canvas 编码 JPEG/PNG 夹具');
+  {
+    const p = await ImageToPdf.prepare({ bytes: jpeg169, mime: 'image/jpeg' });
+    ok(p.direct === true && p.format === 'jpeg' && p.sourceFormat === 'jpeg',
+      `图片: JPEG 签名直嵌（note=${p.note || '无'}）`);
+    await builder.addImage({ bytes: p.bytes, format: p.format });
+    expectedPages.push([960, 540, 192, 108, 'jpeg16:9']);
+  }
+  {
+    const p = await ImageToPdf.prepare({ bytes: png43, mime: 'image/png' });
+    ok(p.direct === true && p.format === 'png' && p.sourceFormat === 'png', '图片: PNG 签名直嵌');
+    await builder.addImage({ bytes: p.bytes, format: p.format });
+    expectedPages.push([720, 540, 80, 60, 'png4:3']);
+  }
+
+  // WebP → 转换 PNG（浏览器支持编码时执行；不支持则明确标记未执行）
+  const webp916 = await canvasBytes(90, 160, 'image/webp');
+  if (webp916) {
+    const p = await ImageToPdf.prepare({ bytes: webp916, mime: 'image/webp' });
+    ok(p.direct === false && p.sourceFormat === 'webp' && p.format === 'png', '图片: WebP → 转换 PNG');
+    await builder.addImage({ bytes: p.bytes, format: p.format });
+    expectedPages.push([540, 960, 90, 160, 'webp9:16']);
+  } else {
+    log('NOTE', '图片: 该浏览器不支持 canvas WebP 编码 → 该项未执行（不计通过）');
+  }
+
+  // GIF（真实解码：首帧）与 BMP（真实解码）→ 转换 PNG
+  {
+    const gifBytes = await fetchBytes('/fixtures/static.gif');
+    let gifPrepared = null;
+    let gifError = '';
+    try {
+      gifPrepared = await ImageToPdf.prepare({ bytes: gifBytes, mime: 'image/gif' });
+    } catch (e) {
+      gifError = e.message;
+    }
+    if (gifPrepared) {
+      ok(gifPrepared.direct === false && gifPrepared.sourceFormat === 'gif' && gifPrepared.animated === true, '图片: GIF 识别动图 → 首帧转 PNG');
+      await builder.addImage({ bytes: gifPrepared.bytes, format: gifPrepared.format });
+      expectedPages.push([540, 540, 96, 96, 'gif1:1']);
+    } else {
+      ok(false, `图片: GIF 转换失败: ${gifError}`);
+    }
+  }
+  {
+    const p = await ImageToPdf.prepare({ bytes: await fetchBytes('/fixtures/static.bmp'), mime: 'image/bmp' });
+    ok(p.direct === false && p.sourceFormat === 'bmp' && p.format === 'png', '图片: BMP → 转换 PNG');
+    await builder.addImage({ bytes: p.bytes, format: p.format });
+    expectedPages.push([720, 540, 80, 60, 'bmp4:3']);
+  }
+
+  // SVG → data URL 光栅化（自包含，无外部资源）
+  {
+    const svgBytes = new TextEncoder().encode(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540"><rect width="960" height="540" fill="#204080"/><circle cx="480" cy="270" r="100" fill="#ffaa00"/></svg>'
+    );
+    const p = await ImageToPdf.prepare({ bytes: svgBytes, mime: 'image/svg+xml' });
+    ok(p.direct === false && p.sourceFormat === 'svg' && p.format === 'png', '图片: SVG → 光栅化 PNG');
+    await builder.addImage({ bytes: p.bytes, format: p.format });
+    expectedPages.push([960, 540, 960, 540, 'svg16:9']);
+  }
+
+  // 保存 → 重新解析：页数、顺序、尺寸、宽高比
+  {
+    const saved = await builder.save();
+    ok(saved instanceof Uint8Array && saved[0] === 0x25, 'PDF: save() 返回 %PDF 字节流');
+    const doc = await PDFLibRef.PDFDocument.load(saved);
+    const pages = doc.getPages();
+    ok(pages.length === expectedPages.length, `PDF: 页数 ${pages.length}/${expectedPages.length}（含混合格式）`);
+    let sizeOk = true;
+    let ratioOk = true;
+    pages.forEach((page, i) => {
+      const [ptW, ptH, pxW, pxH] = expectedPages[i];
+      if (Math.abs(page.getWidth() - ptW) > 0.02 || Math.abs(page.getHeight() - ptH) > 0.02) sizeOk = false;
+      const ratioPage = page.getWidth() / page.getHeight();
+      const ratioPixel = pxW / pxH;
+      if (Math.abs(ratioPage - ratioPixel) > 1e-3) ratioOk = false;
+    });
+    ok(sizeOk, 'PDF: 每页尺寸符合短边 540/长边 960 规格');
+    ok(ratioOk, 'PDF: 每页宽高比与原图一致');
+    ok(pages[0].getWidth() === 960 && pages[1].getWidth() === 720, 'PDF: 页序与添加顺序一致（16:9 在前、4:3 在后）');
+  }
+
+  // 失败处理：损坏图片 → 失败路径，不产生空白页
+  {
+    const b2 = await PdfDoc.createPdfBuilder();
+    const good = await ImageToPdf.prepare({ bytes: png43, mime: 'image/png' });
+    await b2.addImage({ bytes: good.bytes, format: good.format });
+    const broken = png43.slice(0, 40); // 头部合法、数据截断：prepare 判直嵌，真实嵌入失败 → 兜底转换亦失败
+    let failedAsExpected = false;
+    try {
+      const p = await ImageToPdf.prepare({ bytes: broken, mime: 'image/png' });
+      try {
+        await b2.addImage({ bytes: p.bytes, format: p.format });
+      } catch {
+        if (p.direct) {
+          try {
+            const converted = await p.convertToPng();
+            await b2.addImage({ bytes: converted.bytes, format: converted.format });
+          } catch {
+            failedAsExpected = true; // 直嵌与兜底均失败 → 计失败页
+          }
+        } else {
+          failedAsExpected = true;
+        }
+      }
+    } catch {
+      failedAsExpected = true;
+    }
+    ok(failedAsExpected, 'PDF: 损坏图片按失败页处理（直嵌+兜底均拒绝）');
+    const d2 = await PDFLibRef.PDFDocument.load(await b2.save());
+    ok(d2.getPageCount() === 1, 'PDF: 失败页不产生空白页（文档仍 1 页）');
+  }
+
+  // AVIF：Chromium 无法以 canvas 合成有效 AVIF 字节流 → 浏览器端真实解码项标记为未执行
+  log('NOTE', 'AVIF: 本环境无法合成有效 AVIF 样本 → 浏览器解码项未执行（签名/bmff 分支由 Node 单测覆盖）');
+
   log('DONE', `共 ${results.filter((r) => r.includes('PASS')).length} 项通过`);
   document.getElementById('results').textContent = results.join('\n');
   document.title = 'HARNESS-FINISHED';

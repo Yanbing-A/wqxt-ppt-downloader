@@ -19,8 +19,9 @@ https://classroom.wqxt.cdut.edu.cn/livingroom?course_id=...&sub_id=...
 ## 功能
 
 - **打包下载 ZIP**：把整节课的幻灯片打包成一个 ZIP（图片按页编号），文件名自动带上课程名与会话标签，例如 `岩浆岩岩石学(B)-2026-10-10第5-6节.zip`。
+- **下载 PDF**：把整节课的幻灯片合成一个 PDF（每页一张幻灯片，页面比例与原图一致），文件名同样自动带课程名与会话标签，例如 `岩浆岩岩石学(B)-2026-10-10第5-6节.pdf`。JPEG/PNG 原始字节直接嵌入（不重新压缩）；WebP/GIF/BMP/AVIF/SVG 等格式由浏览器解码后转为 PNG 嵌入；动图（GIF/动图 WebP）只保留首帧。
 - **课程/会话元数据展示**：面板与弹窗同一行展示课程名（左）与会话标签（右，缺失时隐藏）。
-- **可选的保守内容去重**：面板/弹窗里有「去除不同时间出现的相同幻灯片」勾选框，**默认关闭**；勾选后打包时会自动去掉能证明内容完全相同的重复页（详见下文「保守去重说明」）。不勾选时下载行为与原版完全一致。
+- **可选的保守内容去重**：面板/弹窗里有「去除不同时间出现的相同幻灯片」勾选框，**默认关闭**；勾选后打包 ZIP 与导出 PDF 时会自动去掉能证明内容完全相同的重复页（详见下文「保守去重说明」）。不勾选时下载行为与原版完全一致。
 - **逐页截图（打包下载失效时可使用此功能）**：当页面只提供缩略图或原图接口不可用时，自动逐页点击左侧缩略图并截图。
 - 自动检测课程页，右下角默认显示一个小「PPT」按钮，点开才是下载面板，不会遮挡视频；扩展弹窗里也能操作。
 - 优先读取页面 Vue 组件里的 `pptimgurl`（原图），其次读取 `/pptnote/v1/schedule/search-ppt` 接口，最后才用缩略图/画布兜底。
@@ -51,8 +52,8 @@ Chrome 的安装方式相同，地址是 `chrome://extensions/`。
 
 1. 打开课程回放，确认左侧「PPT」栏已经展开、缩略图能看到。
 2. 点右下角的小「PPT」按钮展开面板，或点浏览器工具栏的扩展图标。
-3. 点 **打包下载 ZIP**。
-4. ZIP 会直接保存到浏览器下载目录。
+3. 点 **打包下载 ZIP**，或点 **下载 PDF** 导出 PDF 版本。
+4. 文件会直接保存到浏览器下载目录。
 
 ZIP 文件名自动由课程名与会话标签生成（两者都取自当前回放页的实时数据）：
 
@@ -64,6 +65,16 @@ ZIP 文件名自动由课程名与会话标签生成（两者都取自当前回�
 
 逐页截图的 ZIP 同理，追加 `-截图` 后缀（例如 `岩浆岩岩石学(B)-2026-10-10第5-6节-截图.zip`）。
 
+**下载 PDF** 的文件名同理，扩展名为 `.pdf`：
+
+```text
+岩浆岩岩石学(B)-2026-10-10第5-6节.pdf          # 课程与会话齐全
+岩浆岩岩石学(B)-PPT.pdf                        # 会话标签缺失时
+问渠课程-PPT.pdf                               # 课程与会话都缺失时（确定性回退）
+```
+
+PDF 每页一张幻灯片：页面尺寸按「短边 540pt、长边不超过 960pt」等比缩放（16:9 → 960×540pt，4:3 → 720×540pt），图片铺满页面、不拉伸不裁切。JPEG 与 PNG 优先原始字节直接嵌入（零重压缩）；其他格式先由浏览器解码（统一 EXIF 方向）再转 PNG；个别直嵌失败的页会自动尝试转换兜底，仍失败则计为失败页并在日志中报告（不会插入空白页）。
+
 ZIP 内的图片按页编号：
 
 ```text
@@ -74,7 +85,7 @@ slide-002.png
 
 ## 保守去重说明
 
-去重是**可选功能**：ZIP 打包按钮下方有一个「去除不同时间出现的相同幻灯片」勾选框（页面浮动面板和扩展弹窗里都有，界面上不出现技术词汇），**默认不勾选**。只有勾选后，打包/截图导出才会进行内容比对；**不勾选时完全不读取/不计算图片内容，下载行为与原版完全一致**（上游刻意保留不同播放时间点出现的相同幻灯片，此设计因此默认关闭去重）。勾选状态在每次导出开始时确定，导出期间勾选框会被禁用。
+去重是**可选功能**：打包按钮下方有一个「去除不同时间出现的相同幻灯片」勾选框（页面浮动面板和扩展弹窗里都有，界面上不出现技术词汇），**默认不勾选**。只有勾选后，打包 ZIP / 导出 PDF / 逐页截图导出才会进行内容比对；**不勾选时完全不读取/不计算图片内容，下载行为与原版完全一致**（上游刻意保留不同播放时间点出现的相同幻灯片，此设计因此默认关闭去重）。勾选状态在每次导出开始时确定，导出期间勾选框会被禁用。PDF 导出同样在**原始图片字节**上做判定（与 ZIP 完全同语义），转换得到的 PNG 字节不参与去重。
 
 判定原则：**只删除能证明内容完全相同的图片**，数据完整性优先于去重效率。
 
@@ -133,17 +144,19 @@ slide-002.png
 ### 自动化测试（Node，零依赖）
 
 ```bash
-node --test tests/dedupe.test.js tests/export-name.test.js tests/wiring.test.js tests/runtime.test.js   # 86 个用例
+node --test tests/dedupe.test.js tests/export-name.test.js tests/wiring.test.js tests/runtime.test.js tests/pdf-doc.test.js tests/pdf-image.test.js   # 129 个用例
 node tests/browser/run.js                               # 真实浏览器验证（需要本机装有 Edge 或 Chrome）
 ```
 
 覆盖范围：
 
 - `tests/dedupe.test.js`（35 用例）：SHA-256 标准向量与 `node:crypto` 交叉验证、字节/像素去重判定、动图与半透明保护、损坏格式保守处理、哈希/解码失败兜底、超大图守卫（mock 解码 API 证明不建画布且 `close()` 必达）、导出会话隔离等；
-- `tests/export-name.test.js`（10 用例）：导出文件名纯函数——中文与合法标点保留、Windows 非法字符/保留设备名/尾部点空格清洗、长度截断不破坏 Unicode（按码点）、三种导出形态、缺会话/全缺回退、同课程不同会话、确定性；
-- `tests/wiring.test.js`（24 用例）：源代码契约测试——勾选框默认状态与位置、选项经弹窗命令显式传递、导出开始时冻结、**busy 在首个 await 前同步占住（快速重复点击防护）**、**会话 URL 在收集前捕获并在收集后立即校验**、**不可变导出快照**、**URL 会话守卫中止导出**、**SPA 导航期间推迟收集**、**collectSlides 过期结果不提交**、**已有导出时命令返回显式错误**、**弹窗轮询与失联恢复**、**缩略图出处防护**、**元数据 UI 双端 textContent 安全渲染**、编号双模式、失败页与重复页分计数、try/finally 恢复 busy、无新增权限与偏好存储；
-- `tests/runtime.test.js`（17 用例）：**可执行运行时回归**——在 vm 沙箱中加载真实 `dedupe.js` + `export-name.js` + `content.js`，以模拟依赖（chrome.runtime、fetch、可变 location.href）驱动 `downloadZip`/`captureAll` 实际运行：收集期间导航不产出 ZIP 且 busy 恢复、相同缩略图兜底/兜底与原图互撞均保留、已验证相同原图仅保留首张、去重关闭保持上游行为、**Vue 元数据 → 文件名与 STATUS 一致**、**目录当前项 + 标题后缀剥离回退**、**泛站名拒绝**、**元数据延迟加载**、**截图文件名**；
-- `tests/browser/run.js`：在**真实 Edge/Chrome** 中执行 `dedupe.js` 默认实现（Web Crypto + createImageBitmap + OffscreenCanvas），对合成夹具（全部为程序生成，不访问任何真实课程内容）验证 16 项，包括跨编码像素去重、EXIF orientation=6 方向旋转生效、半透明/APNG/损坏图保护。最近一次运行：**16/16 通过**。
+- `tests/export-name.test.js`（13 用例）：导出文件名纯函数——中文与合法标点保留、Windows 非法字符/保留设备名/尾部点空格清洗、长度截断不破坏 Unicode（按码点）、四种导出形态（ZIP/截图/PDF/未识别 kind 回退）、缺会话/全缺回退、同课程不同会话、确定性；
+- `tests/pdf-doc.test.js`（13 用例）：PDF 装配模块——用实际 vendored pdf-lib 驱动：单图单页、页序、16:9/4:3/9:16 尺寸、超宽/超高长边 960 封顶、宽高比、空字节/非法格式拒绝、嵌入失败不留空白页、空文档禁止保存、`PDFDocument.load()` 重新解析、pdfLib 注入路径；
+- `tests/pdf-image.test.js`（14 用例）：图片格式分类与转换——文件签名优先于 MIME、JPEG/PNG 直嵌判定、EXIF 方向/渐进式/CMYK JPEG/交错 PNG 的转换触发、GIF/BMP 经注入解码转 PNG（`close()` 必达）、转换失败报错含来源格式、直嵌失败兜底 `convertToPng()`；
+- `tests/wiring.test.js`（27 用例）：源代码契约测试——勾选框默认状态与位置（ZIP → 勾选框 → PDF → 截图）、选项经弹窗命令显式传递、导出开始时冻结、**busy 在首个 await 前同步占住（快速重复点击防护）**、**会话 URL 在收集前捕获并在收集后立即校验**、**不可变导出快照**、**URL 会话守卫中止导出**、**SPA 导航期间推迟收集**、**collectSlides 过期结果不提交**、**已有导出时命令返回显式错误**、**弹窗轮询与失联恢复**、**缩略图出处防护**、**元数据 UI 双端 textContent 安全渲染**、编号双模式、失败页与重复页分计数、try/finally 恢复 busy、无新增权限与偏好存储、manifest 注入顺序、`downloadPdf` 生命周期与去重/失败处理契约；
+- `tests/runtime.test.js`（27 用例）：**可执行运行时回归**——在 vm 沙箱中加载真实 `dedupe.js` + `export-name.js` + `pdf-image.js` + `pdf-doc.js` + `content.js`，以模拟依赖（chrome.runtime、fetch、可变 location.href、注入 PDFLib stub）驱动 `downloadZip`/`downloadPdf`/`captureAll` 实际运行：收集期间导航不产出文件且 busy 恢复、相同缩略图兜底/兜底与原图互撞均保留、已验证相同原图仅保留首张、去重关闭保持上游行为、**Vue 元数据 → 文件名与 STATUS 一致**、**目录当前项 + 标题后缀剥离回退**、**泛站名拒绝**、**元数据延迟加载**、**截图文件名**、PDF 正常生成/部分失败/全部失败/保存失败/快速重复拒绝/快照不可变；
+- `tests/browser/run.js`：在**真实 Edge/Chrome** 中执行 `dedupe.js`、`pdf-image.js`、`pdf-doc.js` 默认实现（Web Crypto + createImageBitmap + OffscreenCanvas + vendored pdf-lib），对合成夹具（全部为程序生成，不访问任何真实课程内容）验证 32 项：跨编码像素去重、EXIF orientation=6 方向旋转生效、半透明/APNG/损坏图保护，以及 JPEG/PNG 真实编码直嵌、WebP/GIF/BMP/SVG 真实解码转换、混合格式导出后 `PDFDocument.load()` 重解析页数/顺序/尺寸/宽高比、损坏图片不产生空白页（AVIF 无法在本环境合成有效样本，浏览器解码项明确标记未执行，不冒充通过）。最近一次运行：**32/32 通过**。
 
 契约测试验证的是源代码关键接线，运行期行为（连续点击、导航时机、弹窗与面板联动）已由 `runtime.test.js` 部分覆盖，其余仍需按下方手动清单在浏览器中人工确认；Node 测试不冒充浏览器覆盖。
 
@@ -165,6 +178,12 @@ node tests/browser/run.js                               # 真实浏览器验证�
 10. **快速重复发起**：导出进行中再次点打包/截图按钮、或在弹窗里再点一次，应被拒绝并提示"已有导出在进行中"，下载目录中不会出现第二个 ZIP。
 11. **弹窗与面板联动**：从页面面板发起导出后打开扩展弹窗，弹窗应显示忙碌并持续跟踪；导出结束后弹窗控件自动恢复。关闭课程页面后，弹窗控件也应恢复可用（提示失去连接）。
 12. **元数据展示与文件名**：面板与弹窗状态区下方应显示课程名（左）与会话标签（右，缺失时隐藏）；导出的 ZIP 文件名形如 `课程名-会话标签.zip`；长课程名以省略号截断显示、悬停可看全文，两侧不重叠。
+13. **PDF 导出**：点 **下载 PDF**（不勾选/勾选去重各一次），确认：
+    - 文件名形如 `课程名-会话标签.pdf`，与面板元数据一致；
+    - PDF 页数 = 面板页数 − 去重页数 − 失败页数，页序与幻灯片顺序一致；
+    - 每页比例与幻灯片一致（16:9 课件铺满页面、无变形），文字清晰无重压缩伪影；
+    - 导出中点 ZIP / 截图 / 再点 PDF 均被拒绝；导出中导航到其他课程则 PDF 不产出；
+    - 面板与扩展弹窗两个入口行为一致，busy 结束后按钮恢复。
 
 ## 常见问题
 
@@ -202,7 +221,10 @@ node tests/browser/run.js                               # 真实浏览器验证�
     返回 `data.list[].content` 是 JSON 字符串，里面同样有 `pptimgurl` / `pptthumb`。
   - DOM 兜底选择器：`.note-ppt_item`、`.ppt_order`、`.ppt_time`、`img`。
   - 页面画布兜底：左侧 canvas / `#ppt_canvas`。
-- `export-name.js` 导出文件名纯函数模块（`buildExportFilename`）：单一入口生成 ZIP/截图（及未来 PDF）文件名；保留中文与合法标点、清洗 Windows 非法字符与保留设备名、去除尾部点空格、按码点截断且超长时优先收缩课程段；元数据缺失时使用确定性回退（`问渠课程-PPT.zip` 等）。
+- `export-name.js` 导出文件名纯函数模块（`buildExportFilename`）：单一入口生成 ZIP/截图/PDF 文件名；保留中文与合法标点、清洗 Windows 非法字符与保留设备名、去除尾部点空格、按码点截断且超长时优先收缩课程段；元数据缺失时使用确定性回退（`问渠课程-PPT.zip` / `问渠课程-PPT.pdf` 等）。
+- `pdf-doc.js` PDF 装配模块（独立无依赖，默认走全局 `PDFLib`，测试可注入）：`createPdfBuilder()` → `addImage({bytes, format})`（只接受规范化 jpeg/png，先嵌入后加页，嵌入失败不留空白页）→ `save()`（无页面禁止生成空 PDF）；页面尺寸按短边 540pt / 长边 ≤960pt 等比换算。
+- `pdf-image.js` 图片格式分类与转换模块（独立无依赖）：依据**文件签名**（复用 `WQXTDedupe.detectSignature`）识别格式，不信任 MIME；JPEG/PNG 原始字节直嵌（EXIF 方向≠1、渐进式/CMYK JPEG、交错 PNG 例外 → 转换烘焙）；WebP/GIF/BMP/AVIF 经 `createImageBitmap`（统一 EXIF 方向）+ `OffscreenCanvas` 转 PNG，动图取首帧；SVG 经 `<img>` + data URL 自包含光栅化（无固有尺寸时按 viewBox 比例长边 1920）；直嵌形态提供 `convertToPng()` 运行时兜底；`bitmap.close()` 在 try/finally 中必达。
+- `vendor/pdf-lib.min.js`：官方 npm 包 `pdf-lib@1.17.1` 的原版 UMD 构建（MIT，见 `vendor/pdf-lib.LICENSE`），本地打包、运行时零网络请求、不修改压缩代码；经 manifest 注入内容脚本隔离世界，不暴露给页面。
 - `background.js`
   - 提供 `WQXT_FETCH_IMAGE`，在页面 fetch 跨域失败时代取图片，只在本机内存里转换为 data URL；
   - 不再申请 `downloads` 权限，ZIP 由页面内 Blob + `<a download>` 触发，只产生一个下载文件。
@@ -226,6 +248,11 @@ wqxt-ppt-downloader/
 ├── content.js
 ├── dedupe.js          # 保守内容去重（SHA-256 + 像素比对）
 ├── export-name.js     # 导出文件名纯函数（课程-会话命名与回退）
+├── pdf-image.js       # 图片格式签名识别 + 浏览器解码转 PNG（PDF 导出前置）
+├── pdf-doc.js         # PDF 装配模块（基于 pdf-lib，可注入）
+├── vendor/
+│   ├── pdf-lib.min.js      # pdf-lib@1.17.1 官方 UMD 构建（原样打包）
+│   └── pdf-lib.LICENSE     # MIT 许可
 ├── popup.html
 ├── popup.css
 ├── popup.js
@@ -237,11 +264,16 @@ wqxt-ppt-downloader/
 │   └── icon128.png
 └── tests/             # 自动化测试（Node 内置框架，零依赖）
     ├── dedupe.test.js       # 去重核心 35 用例
-    ├── export-name.test.js  # 导出文件名纯函数 10 用例
-    ├── wiring.test.js       # 导出选项与生命周期契约 24 用例
-    ├── runtime.test.js      # 运行时回归 17 用例（vm 沙箱驱动真实 downloadZip/captureAll）
+    ├── export-name.test.js  # 导出文件名纯函数 13 用例
+    ├── pdf-doc.test.js      # PDF 装配 13 用例（实际 vendored pdf-lib）
+    ├── pdf-image.test.js    # 图片分类与转换 14 用例（注入解码/编码）
+    ├── wiring.test.js       # 导出选项与生命周期契约 27 用例
+    ├── runtime.test.js      # 运行时回归 27 用例（vm 沙箱驱动真实 downloadZip/downloadPdf/captureAll）
     ├── helpers/
-    │   ├── png.js         # 纯 JS PNG/APNG 构造器
+    │   ├── png.js         # 纯 JS PNG/APNG/WebP 容器构造器
+    │   ├── jpeg.js        # 纯 JS 基线 JPEG 构造器（真实熵编码 + EXIF 注入）
+    │   ├── gif.js         # 纯 JS 静态 GIF 构造器（标准 LZW）
+    │   ├── bmp.js         # 纯 JS BMP 构造器
     │   └── png-decode.js  # 纯 JS PNG 解码器
     └── browser/            # 真实浏览器验证（无头 Edge/Chrome + 合成夹具）
         ├── harness.html

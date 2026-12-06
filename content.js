@@ -986,6 +986,172 @@
     }
   }
 
+  /* ---------- PDF 导出 ---------- */
+
+  // 与 downloadZip 同一套生命周期：冻结选项 → busy → 会话守卫 → 快照 → 逐页 → 生成 → finally 恢复
+  async function downloadPdf(enableDedupe) {
+    const dedupeEnabled = Boolean(enableDedupe);
+    if (state.busy) return;
+    state.busy = true;
+    state.mode = 'pdf';
+    setBusy(true);
+    const exportUrl = location.href;
+    try {
+      await collectSlides();
+      if (sessionChanged(exportUrl)) {
+        log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 PDF）。', 'warn');
+        return;
+      }
+
+      const meta = await refreshSessionMeta();
+      if (sessionChanged(exportUrl)) {
+        log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 PDF）。', 'warn');
+        return;
+      }
+      const course = meta.course;
+      const session = meta.session;
+      const slides = state.slides.slice();
+      if (!slides.length) {
+        log('没有可导出的幻灯片。', 'warn');
+        return;
+      }
+
+      const pdfDocApi = globalThis.WQXTPdfDoc || null;
+      const imageApi = globalThis.WQXTImageToPdf || null;
+      if (!pdfDocApi || !imageApi) {
+        log('PDF 模块未加载，无法导出 PDF。', 'error');
+        return;
+      }
+      const builder = await pdfDocApi.createPdfBuilder();
+      const dedupeApi = dedupeEnabled ? globalThis.WQXTDedupe : null;
+      const deduper = dedupeApi ? dedupeApi.createSlideDeduper() : null;
+      const total = slides.length;
+      const failedPages = []; // 读取/转换失败的原始页序号（≠ 重复页，绝不混计）
+      let duplicated = 0;
+      let animatedPages = 0;
+
+      for (let index = 0; index < slides.length; index += 1) {
+        // 异步操作前检查会话
+        if (sessionChanged(exportUrl)) {
+          log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 PDF）。', 'warn');
+          return;
+        }
+        const slide = slides[index]; // 只遍历快照
+        setProgress(index + 1, total);
+        setStatus(`正在读取 ${index + 1}/${total}…`);
+        let blob = null;
+        let fromFull = false;
+        try {
+          blob = await fetchImageBlob(slide.full);
+          fromFull = true;
+        } catch {
+          if (slide.thumb && slide.thumb !== slide.full) {
+            try {
+              blob = await fetchImageBlob(slide.thumb);
+            } catch {
+              blob = null;
+            }
+          }
+        }
+        // 异步操作后再查一次（fetch 期间可能发生导航）
+        if (sessionChanged(exportUrl)) {
+          log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 PDF）。', 'warn');
+          return;
+        }
+
+        if (!blob) {
+          failedPages.push(index + 1);
+          continue;
+        }
+        const buffer = new Uint8Array(await blob.arrayBuffer());
+        if (!buffer.length) {
+          failedPages.push(index + 1);
+          continue;
+        }
+
+        // 出处防护与 ZIP 一致：仅成功取回且异于缩略图地址的原图参与去重（判定用原始字节）
+        const verifiedOriginal = deduper && fromFull && slide.thumb !== slide.full;
+        if (verifiedOriginal) {
+          let verdict = { keep: true };
+          try {
+            verdict = await deduper.consider({ bytes: buffer, mime: blob.type });
+          } catch {
+            // 校验流程异常 → 保留图片
+          }
+          if (!verdict.keep) {
+            duplicated += 1;
+            continue;
+          }
+        }
+
+        // 转换 + 嵌入：任一步失败即计为该页失败，不产生空白页
+        let prepared = null;
+        try {
+          prepared = await imageApi.prepare({ bytes: buffer, mime: blob.type });
+        } catch {
+          failedPages.push(index + 1);
+          continue;
+        }
+        try {
+          await builder.addImage({ bytes: prepared.bytes, format: prepared.format });
+          if (prepared.animated) animatedPages += 1;
+        } catch {
+          // 直嵌失败（损坏/极少数解析差异）→ 尝试浏览器解码转 PNG 兜底；仍失败计失败页
+          if (!prepared.direct) {
+            failedPages.push(index + 1);
+            continue;
+          }
+          try {
+            const converted = await prepared.convertToPng();
+            await builder.addImage({ bytes: converted.bytes, format: converted.format });
+          } catch {
+            failedPages.push(index + 1);
+            continue;
+          }
+        }
+      }
+
+      // 生成 PDF 前最后确认会话未变
+      if (sessionChanged(exportUrl)) {
+        log('检测到课程页面已切换，本次导出已中止（避免生成混合课程的 PDF）。', 'warn');
+        return;
+      }
+      if (!builder.pageCount) {
+        log('PDF 导出失败：一张图片也没能处理。请改用“逐页截图”。', 'error');
+        return;
+      }
+
+      setStatus('正在生成 PDF…');
+      const exportName = globalThis.WQXTExportName || null;
+      const pdfName = exportName
+        ? exportName.buildExportFilename({ course, session, kind: 'pdf' })
+        : `${course || '问渠课程'}-PPT.pdf`;
+      const pdfBytes = await builder.save();
+      downloadBlob(new Blob([pdfBytes], { type: 'application/pdf' }), pdfName);
+      const failedNote = failedPages.length ? `，第 ${failedPages.join('、')} 页处理失败` : '';
+      const animatedNote = animatedPages ? `，动图页保留首帧（${animatedPages} 页）` : '';
+      if (dedupeEnabled) {
+        log(
+          `PDF 已生成：${builder.pageCount} 页` +
+          `${duplicated ? `，去除 ${duplicated} 张完全相同的重复页` : ''}` +
+          `${animatedNote}${failedNote}。`,
+          failedPages.length ? 'warn' : 'ok'
+        );
+      } else {
+        log(`PDF 已生成：${builder.pageCount} 页${animatedNote}${failedNote}。`, failedPages.length ? 'warn' : 'ok');
+      }
+      setProgress(total, total);
+    } catch (error) {
+      // 任何意外错误都不能把扩展锁死在 busy 状态
+      log(`PDF 导出失败：${String(error?.message || error)}。可重试或改用“逐页截图”。`, 'error');
+    } finally {
+      state.busy = false;
+      state.mode = '';
+      setBusy(false);
+      maybeRecollectAfterExport();
+    }
+  }
+
   /* ---------- 浮动面板 ---------- */
 
   let panel = null;
@@ -1116,6 +1282,7 @@
           <label class="opt" title="仅去除内容完全相同的幻灯片，保留首次出现的页面。内容相似但不完全相同的幻灯片不会被去除。">
             <input type="checkbox" id="dedupe">去除不同时间出现的相同幻灯片
           </label>
+          <button id="pdf">下载 PDF</button>
           <button id="capture">逐页截图（打包下载失效时可使用此功能）</button>
         </div>
         <div class="foot">
@@ -1143,6 +1310,7 @@
       log: shadow.getElementById('log'),
       zip: shadow.getElementById('zip'),
       dedupe: shadow.getElementById('dedupe'),
+      pdf: shadow.getElementById('pdf'),
       capture: shadow.getElementById('capture'),
       refresh: shadow.getElementById('refresh')
     };
@@ -1156,6 +1324,7 @@
       els.panel.classList.remove('hidden');
     });
     els.zip.addEventListener('click', () => downloadZip(els.dedupe.checked));
+    els.pdf.addEventListener('click', () => downloadPdf(els.dedupe.checked));
     els.capture.addEventListener('click', () => captureAll(els.dedupe.checked));
     els.refresh.addEventListener('click', async () => {
       log('正在重新检测…', 'info');
@@ -1182,7 +1351,7 @@
 
   function setBusy(busy) {
     if (!els) return;
-    for (const button of [els.zip, els.capture, els.refresh]) {
+    for (const button of [els.zip, els.pdf, els.capture, els.refresh]) {
       button.disabled = busy;
     }
     els.dedupe.disabled = busy; // 导出期间冻结并禁用选项
@@ -1234,6 +1403,14 @@
         sendResponse({ ok: true });
         downloadZip(Boolean(message.dedupe)); // 弹窗显式传递勾选状态
         break;
+      case 'WQXT_PDF':
+        if (state.busy) {
+          sendResponse({ ok: false, error: '已有导出在进行中，请等待完成' });
+          break;
+        }
+        sendResponse({ ok: true });
+        downloadPdf(Boolean(message.dedupe));
+        break;
       case 'WQXT_CAPTURE':
         if (state.busy) {
           sendResponse({ ok: false, error: '已有导出在进行中，请等待完成' });
@@ -1251,7 +1428,7 @@
     if (!message || typeof message !== 'object') return false;
     if (!String(message.type || '').startsWith('WQXT_')) return false;
     if (message.type === 'WQXT_STATUS' || message.type === 'WQXT_REFRESH' ||
-        message.type === 'WQXT_ZIP' || message.type === 'WQXT_CAPTURE') {
+        message.type === 'WQXT_ZIP' || message.type === 'WQXT_PDF' || message.type === 'WQXT_CAPTURE') {
       handlePopupCommand(message, sendResponse);
       return true;
     }
